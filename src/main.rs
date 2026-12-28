@@ -6,7 +6,7 @@
 use clap::{Parser, ValueEnum};
 use m1_visualiser::eval::{self, ScenarioFormat};
 use m1_visualiser::model::Overlay;
-use m1_visualiser::{dot, html, json, loader, trace};
+use m1_visualiser::{dot, html, json, loader, review, trace};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -36,6 +36,12 @@ struct Args {
     /// Graph title (defaults to the project file's directory name).
     #[arg(long)]
     title: Option<String>,
+    /// Mark the first failed check from a private m1-failure.json report.
+    #[arg(long, value_name = "FILE")]
+    failure: Option<PathBuf>,
+    /// Show project edits and observed changes from m1-impact.json.
+    #[arg(long, value_name = "FILE")]
+    impact: Option<PathBuf>,
     #[command(flatten)]
     overlay: OverlayRequest,
 }
@@ -293,7 +299,7 @@ fn main() {
             }
         };
 
-    let model = match args
+    let mut model = match args
         .overlay
         .build(&project_path, config_path.as_deref(), &model)
     {
@@ -304,6 +310,23 @@ fn main() {
             process::exit(1);
         }
     };
+
+    let annotated = args.failure.is_some() || args.impact.is_some();
+    if annotated {
+        if args.format == Format::Csv {
+            eprintln!("m1-visualiser: --failure and --impact require HTML, JSON or DOT output");
+            process::exit(1);
+        }
+        if let Err(e) = review::attach(
+            &mut model,
+            args.failure.as_deref(),
+            args.impact.as_deref(),
+            args.overlay.at_time.is_some(),
+        ) {
+            eprintln!("m1-visualiser: {e}");
+            process::exit(1);
+        }
+    }
 
     let rendered = match args.format {
         Format::Dot => dot::render(&model),
@@ -330,7 +353,9 @@ fn main() {
     inputs.extend(args.overlay.overlay_trace);
     inputs.extend(args.overlay.compare_trace);
     inputs.extend(args.overlay.compare_config);
-    if let Err(e) = output::write(&out, rendered.as_bytes(), &inputs) {
+    inputs.extend(args.failure);
+    inputs.extend(args.impact);
+    if let Err(e) = output::write(&out, rendered.as_bytes(), &inputs, annotated) {
         eprintln!("m1-visualiser: {}: {e}", out.display());
         process::exit(1);
     }

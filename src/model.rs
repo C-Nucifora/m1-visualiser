@@ -404,6 +404,12 @@ pub struct GraphModel {
     /// un-overlaid model serialises byte-identically to v1 (the `skip` below).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub overlay: Option<Overlay>,
+    /// Optional CI annotation. Paths in the source report are never followed.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub failure: Option<crate::review::Failure>,
+    /// Optional historical project and channel changes.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub impact: Option<crate::review::Impact>,
 }
 
 impl GraphModel {
@@ -414,6 +420,8 @@ impl GraphModel {
             nodes: Vec::new(),
             edges: Vec::new(),
             overlay: None,
+            failure: None,
+            impact: None,
         }
     }
 

@@ -19,6 +19,92 @@
 use crate::model::{EdgeKind, GraphModel, GraphNode, NodeKind, Overlay, OverlayCell};
 use std::collections::{BTreeMap, HashMap};
 
+struct Annotations<'a> {
+    overlay: Option<&'a Overlay>,
+    marks: HashMap<&'a str, (&'static str, String)>,
+}
+
+impl<'a> Annotations<'a> {
+    fn new(model: &'a GraphModel) -> Self {
+        let mut marks = HashMap::new();
+        if let Some(impact) = &model.impact {
+            for path in impact.affected_paths() {
+                marks.insert(path.as_str(), ("darkorange3", "Affected".to_owned()));
+            }
+            for change in impact.observations() {
+                let mut label = format!(
+                    "Tick {} · {} → {} · ticks changed {}",
+                    change.first_tick, change.before, change.after, change.changed_ticks,
+                );
+                if change.before_source != change.after_source {
+                    label.push_str(&format!(
+                        " · {} → {}",
+                        change.before_source.as_deref().unwrap_or("—"),
+                        change.after_source.as_deref().unwrap_or("—")
+                    ));
+                }
+                marks.insert(change.path.as_str(), ("purple", label));
+            }
+            for issue in impact.observed.iter().flat_map(|o| &o.violations) {
+                if let Some(path) = &issue.path {
+                    let mut label = format!("Failed {}", issue.rule);
+                    if let Some(tick) = issue.tick {
+                        label.push_str(&format!(" · tick {tick}"));
+                    }
+                    marks.insert(path.as_str(), ("firebrick", label));
+                }
+            }
+        }
+        if let Some(failure) = &model.failure
+            && let Some(channel) = &failure.channel
+        {
+            marks.insert(channel.as_str(), ("firebrick", "Failed".to_owned()));
+        }
+        Self {
+            overlay: model.overlay.as_ref(),
+            marks,
+        }
+    }
+}
+
+fn graph_title(model: &GraphModel) -> Option<String> {
+    let mut lines: Vec<_> = model.title.clone().into_iter().collect();
+    if let Some(failure) = &model.failure {
+        let mut summary = format!("Failed {} · {}", failure.kind, failure.case);
+        if let Some(channel) = &failure.channel {
+            summary.push_str(&format!(" · {channel}"));
+        }
+        if let Some(tick) = failure.tick {
+            summary.push_str(&format!(" · tick {tick}"));
+        }
+        if let Some(expected) = &failure.expected {
+            summary.push_str(&format!(" · expected {expected}"));
+        }
+        if let Some(actual) = &failure.actual {
+            summary.push_str(&format!(" · got {actual}"));
+        }
+        lines.push(summary);
+    }
+    if let Some(impact) = &model.impact {
+        let mut summary = format!("Project edits · {}", impact.changes.len());
+        if let Some(observed) = &impact.observed {
+            if observed.same_time_grid == Some(false) {
+                summary.push_str(" · time axes differ");
+            } else {
+                summary.push_str(&format!(
+                    " · Changed channels · {}",
+                    observed.channels.len()
+                ));
+            }
+            if !observed.violations.is_empty() {
+                summary.push_str(&format!(" · Failed limits · {}", observed.violations.len()));
+            }
+        }
+        lines.push(summary);
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// Render the model as a Graphviz DOT document.
 ///
 /// Subsystem nesting is emitted as nested `subgraph cluster_<id>` blocks: every
@@ -35,8 +121,9 @@ pub fn render(model: &GraphModel) -> String {
     out.push_str("  rankdir=LR;\n");
     out.push_str("  node [fontname=\"Helvetica\"];\n");
     out.push_str("  edge [fontname=\"Helvetica\"];\n");
-    if let Some(title) = &model.title {
-        out.push_str(&format!("  label={};\n", quote(title)));
+    let annotations = Annotations::new(model);
+    if let Some(title) = graph_title(model) {
+        out.push_str(&format!("  label={};\n", quote(&title)));
         out.push_str("  labelloc=t;\n");
     }
 
@@ -67,7 +154,7 @@ pub fn render(model: &GraphModel) -> String {
     // top-level cluster recursively.
     if let Some(top_members) = members.get(&None) {
         for node in top_members {
-            out.push_str(&node_decl(node, 1, model.overlay.as_ref()));
+            out.push_str(&node_decl(node, 1, &annotations));
         }
     }
     if let Some(roots) = children_groups.get(&None) {
@@ -78,7 +165,7 @@ pub fn render(model: &GraphModel) -> String {
                 &children_groups,
                 &members,
                 1,
-                model.overlay.as_ref(),
+                &annotations,
                 &mut out,
             );
         }
@@ -142,7 +229,7 @@ fn emit_cluster<'a>(
     children_groups: &BTreeMap<Option<&'a str>, Vec<&'a str>>,
     members: &BTreeMap<Option<&'a str>, Vec<&'a GraphNode>>,
     depth: usize,
-    overlay: Option<&Overlay>,
+    annotations: &Annotations<'_>,
     out: &mut String,
 ) {
     let indent = "  ".repeat(depth);
@@ -152,12 +239,16 @@ fn emit_cluster<'a>(
         quote(&format!("cluster_{group_id}"))
     ));
     out.push_str(&format!("{indent}  label={};\n", quote(label)));
-    out.push_str(&format!("{indent}  color=orange;\n"));
+    if let Some((color, _)) = annotations.marks.get(group_id) {
+        out.push_str(&format!("{indent}  color={color}; penwidth=3;\n"));
+    } else {
+        out.push_str(&format!("{indent}  color=orange;\n"));
+    }
 
     // Direct non-group members of this cluster.
     if let Some(mems) = members.get(&Some(group_id)) {
         for node in mems {
-            out.push_str(&node_decl(node, depth + 1, overlay));
+            out.push_str(&node_decl(node, depth + 1, annotations));
         }
     }
     // Nested sub-clusters.
@@ -169,7 +260,7 @@ fn emit_cluster<'a>(
                 children_groups,
                 members,
                 depth + 1,
-                overlay,
+                annotations,
                 out,
             );
         }
@@ -183,7 +274,7 @@ fn emit_cluster<'a>(
 /// (see [`at_time_value`]), the value is appended to the label as a final
 /// `\n<value>` segment, so the static export reads the value alongside the
 /// structural metadata. Absent such a cell the label is exactly the v1 label.
-fn node_decl(node: &GraphNode, depth: usize, overlay: Option<&Overlay>) -> String {
+fn node_decl(node: &GraphNode, depth: usize, annotations: &Annotations<'_>) -> String {
     let (shape, color) = node_style(node.kind);
     let mut label = node.label().to_string();
     if let Some(rate) = node.rate_hz {
@@ -191,11 +282,18 @@ fn node_decl(node: &GraphNode, depth: usize, overlay: Option<&Overlay>) -> Strin
     } else if let Some(unit) = &node.unit {
         label.push_str(&format!("\n[{unit}]"));
     }
-    if let Some(value) = overlay.and_then(|o| at_time_value(o, &node.id)) {
+    if let Some(value) = annotations.overlay.and_then(|o| at_time_value(o, &node.id)) {
         label.push_str(&format!("\n{value}"));
     }
+    let (color, emphasis) = match annotations.marks.get(node.id.as_str()) {
+        Some((mark, note)) => {
+            label.push_str(&format!("\n{note}"));
+            (*mark, ", penwidth=3")
+        }
+        None => (color, ""),
+    };
     format!(
-        "{}{} [label={}, shape={}, color={}];\n",
+        "{}{} [label={}, shape={}, color={}{emphasis}];\n",
         "  ".repeat(depth),
         quote(&node.id),
         quote(&label),

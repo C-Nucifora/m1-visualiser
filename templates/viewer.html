@@ -7,8 +7,10 @@
 <title>__TITLE__ — m1-visualiser</title>
 <style>
   html, body { margin: 0; height: 100%; font-family: Helvetica, Arial, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #toolbar, #overlaybar { flex: none; overflow-x: auto; white-space: nowrap; }
   #toolbar {
-    position: fixed; top: 0; left: 0; right: 0; height: 40px;
+    min-height: 40px;
     display: flex; align-items: center; gap: 12px; padding: 0 12px;
     background: #1e1e24; color: #eee; font-size: 14px; z-index: 10;
   }
@@ -48,7 +50,7 @@
   /* Overlay scrubber row: a second toolbar shown only when GRAPH.overlay is set.
      Hidden by default so the structural page (no overlay) is untouched. */
   #overlaybar {
-    position: fixed; top: 40px; left: 0; right: 0; height: 32px;
+    min-height: 32px;
     display: none; align-items: center; gap: 10px; padding: 0 12px;
     background: #26262e; color: #eee; font-size: 13px; z-index: 9;
     border-top: 1px solid #333;
@@ -63,10 +65,21 @@
     padding: 2px 8px; min-width: 160px;
   }
   #overlaybar #readout:empty::before { content: "click a node for its value"; color: #777; }
-  /* Externally-driven channels read distinctly: a dashed border + an "ext" badge.
-     When the overlay bar is shown, the graph viewport drops below it. */
-  body.has-overlay #cy { top: 72px; }
-  #cy { position: absolute; top: 40px; bottom: 0; left: 0; right: 0; }
+  #reviewbar, #reviewbar > div { display: none; }
+  #reviewbar.shown { display: block; flex: none; font-size: 13px; }
+  #reviewbar > div.shown {
+    display: flex; align-items: center; padding: 6px 12px; gap: 12px;
+    white-space: nowrap; overflow: auto; font-variant-numeric: tabular-nums;
+  }
+  #failure-row { background: #fbe8e8; color: #821b29; border-left: 4px solid #c5293c; }
+  #impact-row { background: #fff1d7; color: #6e4002; border-left: 4px solid #ce7d14; }
+  #review-detail { color: #3f295e; }
+  #reviewbar button {
+    border: 1px solid currentColor; border-radius: 4px; font: inherit; font-weight: 600;
+    padding: 4px 8px; color: inherit; background: #fff; cursor: pointer;
+  }
+  #reviewbar button:disabled { display: none; }
+  #cy { flex: 1; min-height: 0; position: relative; }
 </style>
 <script>/*__CYTOSCAPE_JS__*/</script>
 </head>
@@ -106,6 +119,17 @@
   <span id="time-readout">t = 0</span>
   <span id="comparison"></span>
   <span id="readout" aria-live="polite"></span>
+</div>
+<div id="reviewbar" role="region" aria-label="CI review">
+  <div id="failure-row">
+    <button type="button" id="jump-failure">Go to failure</button>
+    <span id="failure-summary"></span>
+  </div>
+  <div id="impact-row">
+    <button type="button" id="next-change">Next change</button>
+    <span id="impact-summary"></span>
+    <span id="review-detail" aria-live="polite"></span>
+  </div>
 </div>
 <div id="cy"></div>
 <script>
@@ -292,6 +316,18 @@ document.addEventListener("DOMContentLoaded", function () {
           "background-color": "data(dColor)",
           "border-width": 3, "border-color": "#fff", "z-index": 25
         }
+      },
+      {
+        selector: "node.affected",
+        style: { "border-width": 3, "border-color": "#ce7d14", "border-style": "dashed" }
+      },
+      {
+        selector: "node.observed",
+        style: { "border-width": 4, "border-color": "#7849a4", "border-style": "solid" }
+      },
+      {
+        selector: "node.regression",
+        style: { "border-width": 5, "border-color": "#c5293c", "border-style": "double", "z-index": 35 }
       }
     ],
     // The default layout is a layered (breadthfirst, directed) DAG read that
@@ -467,7 +503,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var downstream = walkCone(node, "out");
     var cone = node.union(upstream).union(downstream);
     // Dim everything not in the cone, then paint the two arms over the top.
-    cy.elements().not(cone).addClass("cone-dimmed");
+    cy.elements().not(cone.union(reviewNodes)).addClass("cone-dimmed");
     upstream.addClass("cone-up");
     downstream.addClass("cone-down");
     node.addClass("cone-focus");
@@ -485,6 +521,129 @@ document.addEventListener("DOMContentLoaded", function () {
     if (typeof cell.bool === "boolean") { return String(cell.bool); }
     if (typeof cell.str === "string") { return cell.str; }
     return "—";
+  }
+
+  // CI reports are data only. Never turn their paths into links or treat
+  // report values as markup. The graph may include deleted or renamed nodes.
+  var reviewNodes = cy.collection();
+  var setTick = null;
+  if (GRAPH.failure || GRAPH.impact) {
+    document.getElementById("reviewbar").classList.add("shown");
+    var currentReview = document.getElementById("review-detail");
+    var notes = new Map();
+    var entries = [];
+
+    function mark(id, cls) {
+      var node = cy.getElementById(id);
+      if (!node.length || !node.isNode()) { return null; }
+      node.addClass(cls);
+      return node;
+    }
+
+    function showReview(id, tick) {
+      if (setTick && Number.isInteger(tick) && tick >= 0 && tick < GRAPH.overlay.time.length) {
+        setTick(tick);
+      }
+      if (!id) { return; }
+      var node = cy.getElementById(id);
+      if (!node.length || !node.isNode()) { return; }
+      node.ancestors().forEach(expandNode);
+      refreshCollapseBtn();
+      if (node.hasClass("dimmed")) {
+        searchInput.value = "";
+        applySearch();
+      }
+      node.emit("tap");
+      cy.center(node);
+    }
+
+    function describe(value) {
+      return value === null ? "—" : JSON.stringify(value);
+    }
+
+    function addEntry(id, text, tick) {
+      var entry = { id: id, text: id + " · " + text, tick: tick };
+      if (Number.isInteger(tick) && GRAPH.overlay && tick >= GRAPH.overlay.time.length) {
+        entry.text += " · outside trace";
+      }
+      entries.push(entry);
+      if (!notes.has(id)) { notes.set(id, []); }
+      notes.get(id).push(entry.text);
+    }
+
+    var failure = GRAPH.failure;
+    if (failure) {
+      var summary = ["Failed " + failure.kind, failure.case];
+      var failedNode = failure.channel && mark(failure.channel, "regression");
+      if (failure.channel) {
+        summary.push(failure.channel + (failedNode ? "" : " (absent from graph)"));
+      }
+      if (Number.isInteger(failure.tick)) { summary.push("tick " + failure.tick); }
+      if ("expected" in failure) { summary.push("expected " + describe(failure.expected)); }
+      if ("actual" in failure) { summary.push("got " + describe(failure.actual)); }
+      document.getElementById("failure-summary").textContent = summary.join(" · ");
+      document.getElementById("failure-row").classList.add("shown");
+      var jump = document.getElementById("jump-failure");
+      jump.disabled = !failedNode && !(GRAPH.overlay && Number.isInteger(failure.tick));
+      jump.addEventListener("click", function () { showReview(failure.channel, failure.tick); });
+    }
+
+    var impact = GRAPH.impact;
+    if (impact) {
+      var edits = impact.changes || [];
+      var observed = impact.observed && impact.observed.channels || [];
+      var affected = impact.affected || {};
+      var paths = new Set([].concat(affected.channels, affected.functions, affected.groups));
+      paths.forEach(function (id) { mark(id, "affected"); });
+      edits.forEach(function (edit) {
+        mark(edit.path, "affected");
+        var field = edit.field ? " " + edit.field : "";
+        addEntry(edit.path, edit.change + field + " · " + describe(edit.before) + " → " + describe(edit.after));
+      });
+      observed.forEach(function (change) {
+        mark(change.path, "observed");
+        var text = "tick " + change.first_tick + " · " + describe(change.before) +
+          " → " + describe(change.after) + " · " + change.changed_ticks +
+          (change.changed_ticks === 1 ? " changed tick" : " changed ticks");
+        if (change.before_source !== change.after_source) {
+          text += " · " + (change.before_source || "—") + " → " + (change.after_source || "—");
+        }
+        addEntry(change.path, text, change.first_tick);
+      });
+      var violations = impact.observed && impact.observed.violations || [];
+      violations.forEach(function (issue) {
+        if (!issue.path) { return; }
+        mark(issue.path, "regression");
+        var at = Number.isInteger(issue.tick) ? " · tick " + issue.tick : "";
+        addEntry(issue.path, "Failed " + issue.rule + at, issue.tick);
+      });
+      document.getElementById("impact-row").classList.add("shown");
+      var counts = edits.length + (edits.length === 1 ? " edit · " : " edits · ") + paths.size + " affected";
+      if (impact.observed) {
+        counts += impact.observed.same_time_grid === false ? " · time axes differ" :
+          " · " + observed.length + " changed in run";
+      }
+      if (violations.length) {
+        counts += " · " + violations.length + (violations.length === 1 ? " failed limit" : " failed limits");
+      }
+      document.getElementById("impact-summary").textContent = counts;
+      var next = document.getElementById("next-change");
+      var nextIndex = 0;
+      next.disabled = !entries.length;
+      next.addEventListener("click", function () {
+        var entry = entries[nextIndex];
+        nextIndex = (nextIndex + 1) % entries.length;
+        showReview(entry.id, entry.tick);
+        currentReview.textContent = entry.text;
+      });
+      cy.on("tap", "node", function (evt) {
+        var id = evt.target.id();
+        currentReview.textContent = notes.has(id) ? notes.get(id).join(" · ") :
+          (paths.has(id) ? id + " · affected" : "");
+      });
+    }
+    var marked = cy.nodes(".affected, .observed, .regression");
+    reviewNodes = marked.union(marked.ancestors());
   }
 
   // --- VALUE overlay: colour/size by value, time scrubber, value readout ------
@@ -617,6 +776,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (scrubber) {
       scrubber.min = "0";
       scrubber.max = String(lastTick);
+      setTick = function (i) { scrubber.value = String(i); applyOverlayAtTick(i); };
       scrubber.value = String(startTick);
       scrubber.addEventListener("input", function () {
         applyOverlayAtTick(scrubber.valueAsNumber || 0);
@@ -693,17 +853,17 @@ document.addEventListener("DOMContentLoaded", function () {
     function applyDiff() {
       cy.elements().removeClass("changed cone-dimmed");
       if (changedIds.size === 0) { return; }
-      var changedNodes = cy.collection();
       cy.nodes().forEach(function (n) {
         if (changedIds.has(n.data("id"))) {
           var no = (overlay.nodes || {})[n.data("id")] || {};
           n.data("dColor", deltaColor(no.max_abs_delta));
           n.addClass("changed");
-          changedNodes = changedNodes.union(n);
         }
       });
       // Dim everything outside the changed set so the moved cone is the focus.
-      cy.elements().not(changedNodes).addClass("cone-dimmed");
+      var changedNodes = cy.nodes(".changed");
+      var visible = changedNodes.union(changedNodes.ancestors()).union(reviewNodes);
+      cy.elements().not(visible).addClass("cone-dimmed");
     }
 
     // Step the per-tick delta over overlay.time: refresh the time readout for the
@@ -740,6 +900,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (dScrubber) {
       dScrubber.min = "0";
       dScrubber.max = String(dLastTick);
+      setTick = function (i) { dScrubber.value = String(i); applyDiffAtTick(i); };
       dScrubber.value = String(dStartTick);
       dScrubber.addEventListener("input", function () {
         applyDiffAtTick(dScrubber.valueAsNumber || 0);

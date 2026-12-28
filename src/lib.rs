@@ -21,4 +21,5 @@ pub mod html;
 pub mod json;
 pub mod loader;
 pub mod model;
+pub mod review;
 pub mod trace;

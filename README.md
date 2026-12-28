@@ -103,6 +103,30 @@ parameters under test out of the scenario inputs so the evaluator reads
 their calibrated values. CSV columns are grouped by node as `before`,
 `after` and `delta`.
 
+### Inspect a failed check or historical change
+
+```sh
+m1-visualiser --failure m1-failure.json --overlay-trace run.json --out failure.html
+m1-visualiser --impact m1-impact.json --out impact.html
+```
+
+Use the same project and run that produced the reports. Both flags accept
+version 1 JSON and work with HTML, JSON and DOT. The viewer marks failures
+in red. **Go to failure** reveals the channel and jumps to the failed tick.
+The viewer opens there by default unless you supply `--at-time`. Checks
+without a channel, such as a missing CAN frame, still show a summary.
+
+**Next change** steps through edits and observed channel differences.
+A dashed orange border marks potential impact. A purple border marks an
+observed change. Failed channel limits appear in red. Select a node to
+see the values and the first differing tick. You can supply either report
+without a trace for a structural review.
+
+The visualiser never opens paths named in a report. It omits replay paths
+and diagnostic details from the graph. The graph still contains case names,
+project symbols and values. Keep it private. On Unix, report annotations
+restrict the output file to its owner, including when replacing a shared file.
+
 **Numeric overlays inherit the evaluator's limitations and should be treated as
 experimental.** `m1-eval` models the project's *schedule*, not the ECU itself
 (no execution budgets, stalls, preemption, or watchdogs), and its offline
