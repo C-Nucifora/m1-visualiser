@@ -36,19 +36,30 @@ struct Args {
     /// Graph title (defaults to the project file's directory name).
     #[arg(long)]
     title: Option<String>,
-    /// Overlay computed VALUES from a scenario file (`.toml`/`.json`), run
-    /// through `m1-eval`. Mutually exclusive with `--overlay-log`. Off by
-    /// default — without any overlay flag the output is the structural v1 graph.
+    #[command(flatten)]
+    overlay: OverlayRequest,
+}
+
+#[derive(clap::Args, Debug)]
+struct OverlayRequest {
+    /// Evaluate a scenario (.toml or .json) and display the resulting values.
     #[arg(long, value_name = "FILE")]
     overlay_scenario: Option<PathBuf>,
-    /// Overlay computed VALUES from a recorded log (`.csv`, or `.ld` with
-    /// `--features ld`). With one or more `--override`, switches to a DIFF
-    /// overlay instead. Mutually exclusive with `--overlay-scenario`.
+    /// Replay a recorded log (.csv, or .ld with the ld feature).
     #[arg(long, value_name = "FILE")]
     overlay_log: Option<PathBuf>,
     /// Overlay an evaluator .json or .csv trace with one cell per tick.
     #[arg(long, value_name = "FILE")]
     overlay_trace: Option<PathBuf>,
+    /// Compare against a reference evaluator trace (.json or .csv).
+    #[arg(long, value_name = "FILE")]
+    compare_trace: Option<PathBuf>,
+    /// Rerun the same scenario with this reference calibration.
+    #[arg(long, value_name = "FILE")]
+    compare_config: Option<PathBuf>,
+    /// Hold the nearest reference sample fixed while scrubbing this run.
+    #[arg(long, value_name = "SECONDS", allow_negative_numbers = true)]
+    compare_time: Option<f64>,
     /// Register a counterfactual override `CH=value-or-expr` (repeatable).
     /// Requires `--overlay-log`; switches it from a value overlay to a DIFF
     /// overlay of the override's downstream cone.
@@ -56,7 +67,7 @@ struct Args {
     overrides: Vec<String>,
     /// The scrubber's initial time in seconds — the viewer opens on the nearest
     /// tick. Defaults to the last tick (the design's "last-tick value").
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", allow_negative_numbers = true)]
     at_time: Option<f64>,
 }
 
@@ -133,32 +144,8 @@ fn resolve_config(
     Ok(found)
 }
 
-/// The overlay-flag inputs, grouped so the guard + dispatch logic lives in one
-/// well-named place rather than inline in `main`.
-struct OverlayRequest<'a> {
-    /// `--overlay-scenario` (VALUE overlay from a scenario file).
-    scenario: Option<&'a Path>,
-    /// `--overlay-log` (VALUE overlay from a log; DIFF when `overrides` present).
-    log: Option<&'a Path>,
-    trace: Option<&'a Path>,
-    /// `--override` specs (repeatable; require `log`).
-    overrides: &'a [String],
-    /// `--at-time` seconds (the scrubber's initial tick; default = last tick).
-    at_time: Option<f64>,
-}
-
-impl OverlayRequest<'_> {
-    /// Build the overlay this request asks for, or `Ok(None)` when no overlay
-    /// flag is set (the v1 path).
-    ///
-    /// Guards, all fail-loud:
-    /// - `--overlay-scenario` and `--overlay-log` are mutually exclusive.
-    /// - `--override` requires `--overlay-log` (never silently a value overlay).
-    ///
-    /// On success the chosen `m1-eval` run produces an [`Overlay`], onto which the
-    /// scrubber's start tick is recorded: the nearest tick to `--at-time`, or the
-    /// last tick by default. Usage errors and engine failures both surface as a
-    /// `String` the caller prints before exiting 1.
+impl OverlayRequest {
+    /// Resolve one source and, optionally, one reference run.
     fn build(
         &self,
         project: &Path,
@@ -166,12 +153,14 @@ impl OverlayRequest<'_> {
         model: &m1_visualiser::model::GraphModel,
     ) -> Result<Option<Overlay>, String> {
         // Mutually-exclusive sources.
-        if self.scenario.is_some() && self.log.is_some() {
+        if self.overlay_scenario.is_some() && self.overlay_log.is_some() {
             return Err(
                 "--overlay-scenario and --overlay-log are mutually exclusive (pick one)".into(),
             );
         }
-        if self.trace.is_some() && (self.scenario.is_some() || self.log.is_some()) {
+        if self.overlay_trace.is_some()
+            && (self.overlay_scenario.is_some() || self.overlay_log.is_some())
+        {
             return Err(
                 "--overlay-trace conflicts with --overlay-scenario and --overlay-log".into(),
             );
@@ -181,31 +170,65 @@ impl OverlayRequest<'_> {
         }
         // An override only makes sense against a log (the counterfactual ground
         // truth); without one it is a usage error, never a silent value overlay.
-        if !self.overrides.is_empty() && self.log.is_none() {
+        if !self.overrides.is_empty() && self.overlay_log.is_none() {
             return Err("--override requires --overlay-log".into());
         }
 
+        let compare = self.compare_config.is_some()
+            || self.compare_trace.is_some()
+            || self.compare_time.is_some();
+        if compare && !self.overrides.is_empty() {
+            return Err(
+                "--override already compares to a log and cannot take another reference".into(),
+            );
+        }
+        if self.compare_config.is_some() {
+            if self.overlay_scenario.is_none() || cfg.is_none() {
+                return Err("--compare-config requires --overlay-scenario and a current calibration (--config)".into());
+            }
+            if self.compare_trace.is_some() {
+                return Err("choose one of --compare-trace and --compare-config".into());
+            }
+        }
         let nodes = &model.nodes;
-        let overlay = if let Some(scenario_path) = self.scenario {
+        let mut reference = None;
+        let mut overlay = if let Some(scenario_path) = &self.overlay_scenario {
             let src = std::fs::read_to_string(scenario_path)
                 .map_err(|e| format!("{}: {e}", scenario_path.display()))?;
             let format = scenario_format(scenario_path)?;
-            eval::run_value_scenario(project, cfg, &src, format, nodes)
-                .map_err(|e| e.to_string())?
-        } else if let Some(log_path) = self.log {
+            let run = |config| {
+                eval::run_value_scenario(project, config, &src, format, nodes)
+                    .map_err(|e| e.to_string())
+            };
+            let current = run(cfg)?;
+            if let Some(path) = &self.compare_config {
+                reference = Some(run(Some(path)).map_err(|e| format!("{}: {e}", path.display()))?);
+            }
+            current
+        } else if let Some(log_path) = &self.overlay_log {
             if self.overrides.is_empty() {
                 eval::run_value_log(project, cfg, log_path, nodes).map_err(|e| e.to_string())?
             } else {
-                eval::run_diff(project, cfg, log_path, self.overrides, nodes)
+                eval::run_diff(project, cfg, log_path, &self.overrides, nodes)
                     .map_err(|e| e.to_string())?
             }
-        } else if let Some(path) = self.trace {
+        } else if let Some(path) = &self.overlay_trace {
             trace::load(path, nodes)?
+        } else if compare || self.at_time.is_some() {
+            return Err(
+                "choose an overlay with --overlay-trace, --overlay-log or --overlay-scenario"
+                    .into(),
+            );
         } else {
-            // No overlay flag: the structural v1 path.
             return Ok(None);
         };
 
+        if let Some(path) = &self.compare_trace {
+            reference = Some(trace::load(path, nodes)?);
+        }
+        if compare {
+            overlay = overlay.compare(reference, self.compare_time)?;
+        }
         Ok(Some(self.apply_start_tick(overlay)))
     }
 
@@ -270,18 +293,10 @@ fn main() {
             }
         };
 
-    // Optionally compute and fold an overlay onto the structural model. With no
-    // overlay flag this is a no-op and the render below is byte-for-byte the v1
-    // tool. A usage error (bad flag combination) or an engine `EvalError` both
-    // exit 1, mirroring a load/write failure's shape.
-    let overlay_request = OverlayRequest {
-        scenario: args.overlay_scenario.as_deref(),
-        log: args.overlay_log.as_deref(),
-        trace: args.overlay_trace.as_deref(),
-        overrides: &args.overrides,
-        at_time: args.at_time,
-    };
-    let model = match overlay_request.build(&project_path, config_path.as_deref(), &model) {
+    let model = match args
+        .overlay
+        .build(&project_path, config_path.as_deref(), &model)
+    {
         Ok(Some(overlay)) => model.with_overlay(overlay),
         Ok(None) => model,
         Err(e) => {
@@ -310,9 +325,11 @@ fn main() {
         .out
         .unwrap_or_else(|| PathBuf::from(format!("m1-graph.{}", args.format.ext())));
 
-    inputs.extend(args.overlay_scenario);
-    inputs.extend(args.overlay_log);
-    inputs.extend(args.overlay_trace);
+    inputs.extend(args.overlay.overlay_scenario);
+    inputs.extend(args.overlay.overlay_log);
+    inputs.extend(args.overlay.overlay_trace);
+    inputs.extend(args.overlay.compare_trace);
+    inputs.extend(args.overlay.compare_config);
     if let Err(e) = output::write(&out, rendered.as_bytes(), &inputs) {
         eprintln!("m1-visualiser: {}: {e}", out.display());
         process::exit(1);

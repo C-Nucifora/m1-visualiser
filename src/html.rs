@@ -130,6 +130,7 @@ mod tests {
             external: ["Root.Engine.Output".to_string()].into_iter().collect(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: Some(1),
         };
         g.with_overlay(overlay)
@@ -172,6 +173,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: vec!["Root.Engine.Speed".to_string()],
             eps: Some(1e-9),
+            reference_time: None,
             start_tick: Some(1),
         };
         g.with_overlay(overlay)

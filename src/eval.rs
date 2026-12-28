@@ -17,7 +17,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use m1_eval::{Counterfactual, Engine, InputKind, InputSeries, Log, Scenario, Trace, Value};
+use m1_eval::{
+    Counterfactual, Engine, InputKind, InputSeries, Log, M1Scalar, Scenario, Trace, Value,
+};
 
 use crate::model::{GraphNode, NodeOverlay, Overlay, OverlayCell, OverlayKind};
 
@@ -49,6 +51,10 @@ pub enum ScenarioFormat {
 /// [`Overlay::external`]. The result carries `kind = Value`, an empty `changed`
 /// set, and `eps = None` (those are diff-mode concerns).
 pub fn value_overlay_from_trace(trace: &Trace, nodes: &[GraphNode]) -> Overlay {
+    trace_overlay(trace, nodes, exported_cell)
+}
+
+fn trace_overlay(trace: &Trace, nodes: &[GraphNode], cell: fn(&Value) -> OverlayCell) -> Overlay {
     let node_ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
 
     let overlay_nodes = trace
@@ -61,7 +67,7 @@ pub fn value_overlay_from_trace(trace: &Trace, nodes: &[GraphNode]) -> Overlay {
             // Switch to channel_sample_at_tick once that API is released.
             let gap = trace.time.len().saturating_sub(column.len());
             let mut series = vec![OverlayCell::Missing; gap];
-            series.extend(column.iter().take(trace.time.len()).map(value_cell));
+            series.extend(column.iter().take(trace.time.len()).map(cell));
             (path.clone(), NodeOverlay::values(series))
         })
         .collect();
@@ -80,6 +86,7 @@ pub fn value_overlay_from_trace(trace: &Trace, nodes: &[GraphNode]) -> Overlay {
         external,
         changed: Vec::new(),
         eps: None,
+        reference_time: None,
         start_tick: None,
     }
 }
@@ -123,7 +130,7 @@ pub fn value_overlay_from_log(log: &Log, nodes: &[GraphNode]) -> Overlay {
                 .iter()
                 .map(|t| {
                     if has_started(series, *t) {
-                        value_cell(&series.sample(*t))
+                        exported_cell(&series.sample(*t))
                     } else {
                         OverlayCell::Missing
                     }
@@ -140,6 +147,7 @@ pub fn value_overlay_from_log(log: &Log, nodes: &[GraphNode]) -> Overlay {
         external: BTreeSet::new(),
         changed: Vec::new(),
         eps: None,
+        reference_time: None,
         start_tick: None,
     }
 }
@@ -159,7 +167,8 @@ pub fn diff_overlay(cf: &Counterfactual, nodes: &[GraphNode]) -> Overlay {
 }
 
 fn diff_with_log(cf: &Counterfactual, nodes: &[GraphNode], log: Option<&Log>) -> Overlay {
-    let mut overlay = value_overlay_from_trace(&cf.trace, nodes);
+    // Counterfactuals compare the engine's exact widened values on both sides.
+    let mut overlay = trace_overlay(&cf.trace, nodes, value_cell);
     overlay.kind = OverlayKind::Diff;
     overlay.eps = Some(cf.diff.eps);
     let by_name: BTreeMap<_, _> = log
@@ -211,6 +220,18 @@ fn number_cell(value: f64) -> OverlayCell {
     } else {
         OverlayCell::Missing
     }
+}
+
+// Evaluator JSON and CSV use the shortest decimal that round-trips to
+// binary32. Widening first turns e.g. 0.1 into 0.10000000149011612 and
+// incorrectly marks a run as changed against its own saved trace.
+fn exported_cell(value: &Value) -> OverlayCell {
+    if let Value::M1(M1Scalar::FloatingPoint(n)) = value
+        && n.is_finite()
+    {
+        return OverlayCell::Num(n.to_string().parse().expect("finite f32 decimal"));
+    }
+    value_cell(value)
 }
 
 /// Map one `m1-eval` [`Value`] to a faithful, ramp-aware [`OverlayCell`].

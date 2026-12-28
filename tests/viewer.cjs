@@ -180,3 +180,28 @@ try {
   sparse.cy.destroy();
 }
 console.log('viewer clears old samples and tracks exact provenance: passed');
+
+const comparison = boot({
+  ...graph, overlay: { kind: 'diff', time: [0, 1, 2, 3], reference_time: 0,
+    changed: ['Root.A'], nodes: { 'Root.A': {
+      baseline: [{ bool: false }, { str: 'Idle' }, null, { num: 5 }],
+      series: [{ bool: true }, null, { num: 0 }, { num: 2 }],
+      delta: [null, null, null, -3], max_abs_delta: 3
+    } } }
+});
+try {
+  const { cy, elements: e } = comparison;
+  assert.equal(e.comparison.textContent, '1 changed · reference at 0 s → current');
+  const node = cy.getElementById('Root.A');
+  assert.equal(node.hasClass('changed'), true);
+  node.emit('tap');
+  const expected = ['false → true (Δ —)', 'Idle → — (Δ —)', '— → 0 (Δ —)', '5 → 2 (Δ -3)'];
+  for (const i of [0, 1, 2, 3, 0]) {
+    e.scrubber.value = String(i);
+    e.scrubber.listeners.input();
+    assert.equal(e.readout.textContent, 'Root.A: ' + expected[i]);
+  }
+} finally {
+  comparison.cy.destroy();
+}
+console.log('viewer shows both sides of sparse and nonnumeric changes: passed');

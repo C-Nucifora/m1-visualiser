@@ -80,6 +80,29 @@ first sample, then holds that value until the next sample. CSV export writes
 every tick and leaves missing values blank. Keep graphs and CSVs private if
 they contain project data.
 
+### Compare runs, times or calibrations
+
+```sh
+m1-visualiser --overlay-trace current.json --compare-trace previous.json
+m1-visualiser --overlay-trace run.json --compare-time 0.1 --at-time 0.2
+m1-visualiser --overlay-scenario run.toml --config current.m1cfg \
+  --compare-config previous.m1cfg --format csv --out changes.csv
+```
+
+The viewer highlights every node that changed during the run. Click a node
+to see its reference and current value at the selected tick. The signed
+delta is current minus reference. A missing sample on one side still counts
+as a change. Only pairs of numbers have a delta.
+
+`--compare-trace` compares matching ticks and requires identical time axes.
+`--compare-time` fixes the reference at its nearest tick, with ties going to
+the earlier tick. Use it alone to inspect two times in one run, or alongside
+a second trace to compare runs with different sampling rates.
+`--compare-config` runs the same scenario with both calibrations. Leave the
+parameters under test out of the scenario inputs so the evaluator reads
+their calibrated values. CSV columns are grouped by node as `before`,
+`after` and `delta`.
+
 **Numeric overlays inherit the evaluator's limitations and should be treated as
 experimental.** `m1-eval` models the project's *schedule*, not the ECU itself
 (no execution budgets, stalls, preemption, or watchdogs), and its offline

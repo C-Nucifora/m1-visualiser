@@ -159,6 +159,7 @@ impl Trace {
             external,
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         })
     }

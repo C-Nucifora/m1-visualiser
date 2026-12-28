@@ -18,7 +18,7 @@ ld = ["m1-eval/ld"]
 clap = { version = "4", features = ["derive"] }
 csv = "1.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = "3"
 m1-core = { git = "https://github.com/C-Nucifora/m1-core.git", tag = "v0.15.1" }
 m1-typecheck = { git = "https://github.com/C-Nucifora/m1-typecheck.git", tag = "v0.52.0" }

@@ -102,9 +102,10 @@
      (no overlay) never sees it. -->
 <div id="overlaybar">
   <span class="ovlabel">tick</span>
-  <input id="scrubber" type="range" min="0" max="0" value="0" step="1" />
+  <input id="scrubber" aria-label="Trace tick" type="range" min="0" max="0" value="0" step="1" />
   <span id="time-readout">t = 0</span>
-  <span id="readout"></span>
+  <span id="comparison"></span>
+  <span id="readout" aria-live="polite"></span>
 </div>
 <div id="cy"></div>
 <script>
@@ -646,6 +647,10 @@ document.addEventListener("DOMContentLoaded", function () {
     if (dStartTick > dLastTick) { dStartTick = dLastTick; }
 
     var changedIds = new Set(overlay.changed || []);
+    var comparison = document.getElementById("comparison");
+    comparison.textContent = changedIds.size + " changed · " +
+      (typeof overlay.reference_time === "number" ? "reference at " + overlay.reference_time + " s" : "reference") +
+      " → current";
 
     // The largest max_abs_delta across every node, used to normalise the colour
     // ramp so the most-moved node saturates. Computed once.

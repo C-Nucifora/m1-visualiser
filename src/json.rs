@@ -90,6 +90,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         };
         let g = g.with_overlay(overlay);

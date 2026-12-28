@@ -13,8 +13,8 @@
 //! When a [`GraphModel`] carries a value/diff [`Overlay`], DOT degrades
 //! gracefully: each node's *at-time* cell (its `start_tick`, else its last tick)
 //! is looked up by node id, and a numeric value is appended to that node's label
-//! (e.g. `Speed\n50`). Non-numeric cells and nodes the overlay never touched are
-//! left untouched, so an un-overlaid model renders byte-identically to v1.
+//! (e.g. `Speed\n50`). A comparison shows the reference and current value
+//! plus their numeric difference when available.
 
 use crate::model::{EdgeKind, GraphModel, GraphNode, NodeKind, Overlay, OverlayCell};
 use std::collections::{BTreeMap, HashMap};
@@ -179,7 +179,7 @@ fn emit_cluster<'a>(
 
 /// The DOT declaration line for a single non-group node at the given indent.
 ///
-/// When `overlay` is `Some` and carries a numeric at-time cell for this node
+/// When `overlay` carries a number or a comparison for this node
 /// (see [`at_time_value`]), the value is appended to the label as a final
 /// `\n<value>` segment, so the static export reads the value alongside the
 /// structural metadata. Absent such a cell the label is exactly the v1 label.
@@ -187,12 +187,12 @@ fn node_decl(node: &GraphNode, depth: usize, overlay: Option<&Overlay>) -> Strin
     let (shape, color) = node_style(node.kind);
     let mut label = node.label().to_string();
     if let Some(rate) = node.rate_hz {
-        label.push_str(&format!("\\n{rate} Hz"));
+        label.push_str(&format!("\n{rate} Hz"));
     } else if let Some(unit) = &node.unit {
-        label.push_str(&format!("\\n[{unit}]"));
+        label.push_str(&format!("\n[{unit}]"));
     }
     if let Some(value) = overlay.and_then(|o| at_time_value(o, &node.id)) {
-        label.push_str(&format!("\\n{value}"));
+        label.push_str(&format!("\n{value}"));
     }
     format!(
         "{}{} [label={}, shape={}, color={}];\n",
@@ -204,21 +204,34 @@ fn node_decl(node: &GraphNode, depth: usize, overlay: Option<&Overlay>) -> Strin
     )
 }
 
-/// The node's *at-time* numeric value from an [`Overlay`], or `None`.
-///
-/// The at-time tick is the overlay's [`Overlay::start_tick`] hint when set, else
-/// the shared axis's last tick (the design's "last-tick value"). Only a numeric
-/// ([`OverlayCell::Num`]) cell yields a value to append; boolean/string cells are
-/// label-only and nodes the overlay never touched return `None`. The number is
-/// formatted like Rust's default `f64` display (e.g. `50`, not `50.0`).
-fn at_time_value(overlay: &Overlay, node_id: &str) -> Option<f64> {
-    let series = &overlay.nodes.get(node_id)?.series;
+/// Read a single tick on the shared axis. Comparisons include both sides
+/// even for nonnumeric states and changes in sample availability.
+fn at_time_value(overlay: &Overlay, node_id: &str) -> Option<String> {
+    let node = overlay.nodes.get(node_id)?;
     let tick = overlay
         .start_tick
         .unwrap_or(overlay.time.len().checked_sub(1)?);
-    match series.get(tick)? {
-        OverlayCell::Num(v) => Some(*v),
-        OverlayCell::Bool(_) | OverlayCell::Str(_) | OverlayCell::Missing => None,
+    let after = node.series.get(tick)?;
+    if let Some(baseline) = &node.baseline {
+        let before = baseline.get(tick)?;
+        let mut label = format!("{} → {}", cell_text(before), cell_text(after));
+        if let Some(Some(delta)) = node.delta.as_ref().and_then(|d| d.get(tick)) {
+            label.push_str(&format!(" (Δ {delta})"));
+        }
+        return Some(label);
+    }
+    match after {
+        OverlayCell::Num(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn cell_text(cell: &OverlayCell) -> String {
+    match cell {
+        OverlayCell::Num(n) => n.to_string(),
+        OverlayCell::Bool(b) => b.to_string(),
+        OverlayCell::Str(s) => s.replace(['\n', '\r'], " "),
+        OverlayCell::Missing => "—".into(),
     }
 }
 
@@ -254,6 +267,9 @@ fn edge_style(kind: EdgeKind) -> (&'static str, &'static str) {
 /// Quote and escape a string as a DOT-safe double-quoted identifier/label.
 fn quote(s: &str) -> String {
     let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    // Escape literal backslashes before encoding line breaks. Graphviz
+    // otherwise prints the two characters `\\n` in the visible label.
+    let escaped = escaped.replace('\n', "\\n");
     format!("\"{escaped}\"")
 }
 
@@ -375,6 +391,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         };
         let overlaid = render(&sample().with_overlay(unmatched));
@@ -407,6 +424,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         };
         let dot = render(&sample().with_overlay(overlay));
@@ -417,7 +435,7 @@ mod tests {
         // Last tick (50) is the default at-time value, appended after the unit.
         // The label's newline separators are DOT-escaped (`\\n`) by `quote`.
         assert!(
-            decl.contains("Speed\\\\n[rpm]\\\\n50"),
+            decl.contains("Speed\\n[rpm]\\n50"),
             "expected the at-time value appended to the label:\n{decl}"
         );
     }
@@ -443,6 +461,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: Some(0),
         };
         let dot = render(&sample().with_overlay(overlay));
@@ -451,7 +470,7 @@ mod tests {
             .find(|l| l.contains("\"Root.Engine.Speed\" [label="))
             .expect("Speed node should be declared");
         assert!(
-            decl.contains("Speed\\\\n[rpm]\\\\n10"),
+            decl.contains("Speed\\n[rpm]\\n10"),
             "start_tick=0 should select the first cell (10):\n{decl}"
         );
     }
@@ -478,6 +497,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         };
         let bare = render(&sample());
