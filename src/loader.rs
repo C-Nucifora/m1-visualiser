@@ -121,18 +121,13 @@ pub fn load_with_inputs(
     title: Option<String>,
 ) -> Result<(GraphModel, Vec<PathBuf>), m1_typecheck::project::LoadError> {
     use m1_typecheck::project::LoadError;
+    let mut inputs = project_sources(project_path, config_path).map_err(LoadError::Io)?;
     let mut project = Project::load(project_path)?;
     if let Some(cfg) = config_path {
         project = project.with_config(cfg)?;
     }
-    let project_dir = project_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut inputs = Vec::new();
-    collect_files(project_dir, &mut inputs).map_err(LoadError::Io)?;
-    inputs.sort();
-    let pairs = collect_scripts(&project, project_dir, &inputs).map_err(LoadError::Io)?;
+    let pairs =
+        collect_scripts(&project, project_dir(project_path), &inputs).map_err(LoadError::Io)?;
     let scripts = parse_all(&pairs);
     inputs.push(project_path.to_path_buf());
     inputs.extend(config_path.map(Path::to_path_buf));
@@ -143,42 +138,145 @@ fn path_error(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    let entries = std::fs::read_dir(dir).map_err(|e| path_error(dir, e))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| path_error(dir, e))?;
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(|e| path_error(&path, e))?;
-        if file_type.is_symlink() {
-            let source = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext == "m1scr" || ext.eq_ignore_ascii_case("m1dbc"));
-            // The evaluator follows script/directory symlinks. Refuse those
-            // rather than let an overlay read inputs the alias guard cannot see.
-            let directory = match std::fs::metadata(&path) {
-                Ok(meta) => meta.is_dir(),
-                Err(e) if e.kind() == io::ErrorKind::NotFound && !source => false,
-                Err(e) => return Err(path_error(&path, e)),
-            };
-            if source || directory {
-                return Err(path_error(
-                    &path,
-                    io::Error::other("symlinked project sources are unsupported"),
-                ));
+fn project_dir(project: &Path) -> &Path {
+    project
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn reject_link(path: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(path)
+        .map_err(|e| path_error(path, e))?
+        .is_symlink()
+    {
+        return Err(path_error(
+            path,
+            io::Error::other("symlinked project sources are unsupported"),
+        ));
+    }
+    Ok(())
+}
+
+fn project_sources(project: &Path, config: Option<&Path>) -> io::Result<Vec<PathBuf>> {
+    let dir = project_dir(project);
+    reject_link(dir)?;
+    reject_link(project)?;
+    if let Some(path) = config {
+        reject_link(path)?;
+    }
+    let mut paths = Vec::new();
+    collect_files(dir, &mut paths)?;
+    paths.sort();
+    Ok(paths)
+}
+
+fn is_script(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m1scr"))
+}
+
+fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut pending = vec![root.to_path_buf()];
+    'directories: while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| path_error(&dir, e))?;
+        // Check the whole directory before descending or reading any sources.
+        if dir != root {
+            for entry in &entries {
+                if entry.file_name().eq_ignore_ascii_case("Project.m1prj")
+                    && !entry
+                        .file_type()
+                        .map_err(|e| path_error(&entry.path(), e))?
+                        .is_dir()
+                {
+                    continue 'directories;
+                }
             }
         }
-        if file_type.is_dir() {
-            collect_files(&path, out)?;
-        } else if file_type.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext == "m1scr" || ext.eq_ignore_ascii_case("m1dbc"))
-        {
-            out.push(path);
+        for entry in entries {
+            if entry.file_name().eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|e| path_error(&path, e))?;
+            let source = is_script(&path)
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("m1dbc"));
+            if file_type.is_symlink() {
+                if source
+                    || match std::fs::metadata(&path) {
+                        Ok(metadata) => metadata.is_dir(),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(path_error(&path, e)),
+                    }
+                {
+                    reject_link(&path)?;
+                }
+            } else if file_type.is_dir() {
+                pending.push(path);
+            } else if file_type.is_file() && source {
+                out.push(path);
+            }
         }
     }
+    Ok(())
+}
+
+/// The pinned evaluator walks the entire directory, including nested projects,
+/// links and Git metadata. Give it only the sources the graph can read. Load
+/// the calibration independently from the caller's explicit path.
+pub(crate) fn evaluation_sources(
+    project: &Path,
+    cfg: Option<&Path>,
+) -> io::Result<tempfile::TempDir> {
+    let paths = project_sources(project, cfg)?;
+    let root = project_dir(project);
+    let model = Project::load(project).map_err(|error| io::Error::other(error.to_string()))?;
+    let mut names = BTreeMap::new();
+    for (name, path) in matched_scripts(&model, root, &paths)? {
+        // The released evaluator accepts only bare names ending in .m1scr.
+        if name.contains(['/', '\\']) || !name.ends_with(".m1scr") {
+            return Err(io::Error::other(format!(
+                "the bundled evaluator cannot bind {name}. Use --overlay-trace with a saved run"
+            )));
+        }
+        if names.insert(path, name).is_some() {
+            return Err(path_error(
+                path,
+                io::Error::other("conflicting script declarations"),
+            ));
+        }
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("m1-visualiser-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir()?;
+    copy_source(project, &dir.path().join("Project.m1prj"))?;
+    for path in &paths {
+        let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+        let mut target = dir.path().join(relative);
+        if let Some(name) = names.get(path.as_path()) {
+            target.set_file_name(name);
+        } else if is_script(path) {
+            target.set_extension("m1scr");
+        }
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        copy_source(path, &target)?;
+    }
+    Ok(dir)
+}
+
+fn copy_source(source: &Path, target: &Path) -> io::Result<()> {
+    let mut input = std::fs::File::open(source).map_err(|e| path_error(source, e))?;
+    let mut output = std::fs::File::create_new(target).map_err(|e| path_error(source, e))?;
+    io::copy(&mut input, &mut output).map_err(|e| path_error(source, e))?;
     Ok(())
 }
 
@@ -189,13 +287,25 @@ fn collect_scripts(
     dir: &Path,
     paths: &[PathBuf],
 ) -> io::Result<Vec<(String, String)>> {
-    let mut sources = Vec::new();
-    for path in paths {
-        if path.extension().and_then(|e| e.to_str()) == Some("m1scr") {
+    matched_scripts(project, dir, paths)?
+        .into_iter()
+        .map(|(name, path)| {
             let bytes = std::fs::read(path).map_err(|e| path_error(path, e))?;
-            sources.push((path, String::from_utf8_lossy(&bytes).into_owned()));
-        }
-    }
+            Ok((name, String::from_utf8_lossy(&bytes).into_owned()))
+        })
+        .collect()
+}
+
+fn matched_scripts<'a>(
+    project: &Project,
+    dir: &Path,
+    paths: &'a [PathBuf],
+) -> io::Result<Vec<(String, &'a Path)>> {
+    let sources: Vec<_> = paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|path| is_script(path))
+        .collect();
     let names: BTreeSet<String> = project
         .symbols()
         .iter()
@@ -217,18 +327,20 @@ fn collect_scripts(
         let relative = dir.join(name.replace('\\', "/"));
         let matches: Vec<_> = sources
             .iter()
-            .filter(|(path, _)| {
+            .copied()
+            .filter(|path| {
                 if name.contains(['/', '\\']) {
-                    **path == relative
+                    path.as_os_str().eq_ignore_ascii_case(relative.as_os_str())
                 } else {
-                    path.file_name().and_then(|n| n.to_str()) == Some(name.as_str())
+                    path.file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&name))
                 }
             })
             .collect();
         if matches.len() > 1 {
             let mut paths: Vec<_> = matches
                 .iter()
-                .map(|(path, _)| path.display().to_string())
+                .map(|path| path.display().to_string())
                 .collect();
             paths.sort();
             return Err(io::Error::new(
@@ -236,8 +348,8 @@ fn collect_scripts(
                 format!("ambiguous script {name}: {}", paths.join(", ")),
             ));
         }
-        if let Some((_, source)) = matches.first() {
-            pairs.push((name, source.clone()));
+        if let Some(&source) = matches.first() {
+            pairs.push((name, source));
         }
     }
     Ok(pairs)

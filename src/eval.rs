@@ -251,6 +251,18 @@ fn value_cell(value: &Value) -> OverlayCell {
     }
 }
 
+/// Engine::load reads all inputs eagerly. Drop the private snapshot before
+/// running the scenario, even if loading fails.
+fn load_engine(project: &Path, cfg: Option<&Path>) -> Result<Engine, EvalError> {
+    let sources = crate::loader::evaluation_sources(project, cfg).map_err(|error| {
+        EvalError::UnsupportedConstruct {
+            kind: format!("cannot isolate project sources: {error}"),
+            at: 0,
+        }
+    })?;
+    Engine::load(&sources.path().join("Project.m1prj"), cfg)
+}
+
 /// Run a scenario through the real [`Engine`] and build a [`OverlayKind::Value`]
 /// overlay from the resulting [`Trace`], keyed by the structural model's
 /// `nodes`.
@@ -286,7 +298,7 @@ pub fn run_value_scenario(
             at: 0,
         });
     }
-    let engine = Engine::load(project, cfg)?;
+    let engine = load_engine(project, cfg)?;
     let scenario = match format {
         ScenarioFormat::Toml => Scenario::from_toml_str(scenario_src)?,
         ScenarioFormat::Json => Scenario::from_json_str(scenario_src)?,
@@ -317,7 +329,7 @@ pub fn run_value_log(
     log_path: &Path,
     nodes: &[GraphNode],
 ) -> Result<Overlay, EvalError> {
-    let mut engine = Engine::load(project, cfg)?;
+    let mut engine = load_engine(project, cfg)?;
     engine.load_log(log_path)?;
     let log = engine
         .log()
@@ -343,7 +355,7 @@ pub fn run_diff(
     overrides: &[String],
     nodes: &[GraphNode],
 ) -> Result<Overlay, EvalError> {
-    let mut engine = Engine::load(project, cfg)?;
+    let mut engine = load_engine(project, cfg)?;
     engine.load_log(log_path)?;
     for spec in overrides {
         engine.override_channel(spec)?;

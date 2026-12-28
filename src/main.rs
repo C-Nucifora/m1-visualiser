@@ -106,16 +106,26 @@ fn resolve_project(arg: Option<PathBuf>) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("M1_PROJECT") {
         return Some(PathBuf::from(p));
     }
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        let candidate = dir.join("Project.m1prj");
-        if candidate.is_file() {
-            return Some(candidate);
+    for dir in std::env::current_dir().ok()?.ancestors() {
+        let mut candidate = None;
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case("Project.m1prj") && !entry.file_type().ok()?.is_dir() {
+                let path = entry.path();
+                if name == "Project.m1prj" {
+                    return Some(path);
+                }
+                if candidate.as_ref().is_none_or(|best| &path < best) {
+                    candidate = Some(path);
+                }
+            }
         }
-        if !dir.pop() {
-            return None;
+        if candidate.is_some() {
+            return candidate;
         }
     }
+    None
 }
 
 /// Resolve the config path: explicit `--config` wins. Otherwise discover a
@@ -139,7 +149,11 @@ fn resolve_config(
         let path = entry
             .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?
             .path();
-        if path.extension().and_then(|e| e.to_str()) == Some("m1cfg") {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m1cfg"))
+            && !path.symlink_metadata()?.is_dir()
+        {
             if found.is_some() {
                 // More than one sibling cfg: ambiguous, so use none.
                 return Ok(None);

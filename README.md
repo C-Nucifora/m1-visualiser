@@ -152,7 +152,14 @@ graph carries no such caveat — it reflects the project as parsed.
   (e.g. `$(…)`-parameterised triggers) is absent from the graph rather than
   guessed. Discovery/read errors and ambiguous used script basenames fail the
   export. An explicit relative script filename selects its exact source.
-  Symlinked source files and directories are rejected.
+  The graph and live overlays skip Git metadata and directories belonging
+  to a nested `Project.m1prj`. They reject symlinked project files, scripts,
+  databases, calibrations and source directories. For live overlays, the
+  visualiser copies the project file and its scripts and CAN databases to
+  a private temporary directory and removes it as soon as the evaluator
+  finishes loading. It reads the calibration in place. The bundled
+  evaluator needs bare script names with a lowercase `.m1scr` suffix in
+  the project XML. Use `--overlay-trace` for other declarations.
 - **User calls.** A project function/method whose result is used contributes a
   dependency into its caller. Builtin callees stay excluded. Side-effect-only
   calls do not have an activation or ordering model in this graph.
