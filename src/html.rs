@@ -107,6 +107,8 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(10.0), OverlayCell::Num(50.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -115,6 +117,8 @@ mod tests {
             "Root.Engine.Output".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(20.0), OverlayCell::Num(20.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -145,7 +149,9 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(10.0), OverlayCell::Num(50.0)],
-                delta: Some(vec![0.0, 30.0]),
+                baseline: None,
+                sources: None,
+                delta: Some(vec![Some(0.0), Some(30.0)]),
                 max_abs_delta: Some(30.0),
             },
         );
@@ -153,7 +159,9 @@ mod tests {
             "Root.Engine.Output".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(20.0), OverlayCell::Num(20.0)],
-                delta: Some(vec![0.0, 0.0]),
+                baseline: None,
+                sources: None,
+                delta: Some(vec![Some(0.0), Some(0.0)]),
                 max_abs_delta: Some(0.0),
             },
         );

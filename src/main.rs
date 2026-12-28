@@ -6,7 +6,7 @@
 use clap::{Parser, ValueEnum};
 use m1_visualiser::eval::{self, ScenarioFormat};
 use m1_visualiser::model::Overlay;
-use m1_visualiser::{dot, html, json, loader};
+use m1_visualiser::{dot, html, json, loader, trace};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -46,6 +46,9 @@ struct Args {
     /// overlay instead. Mutually exclusive with `--overlay-scenario`.
     #[arg(long, value_name = "FILE")]
     overlay_log: Option<PathBuf>,
+    /// Overlay an evaluator .json or .csv trace with one cell per tick.
+    #[arg(long, value_name = "FILE")]
+    overlay_trace: Option<PathBuf>,
     /// Register a counterfactual override `CH=value-or-expr` (repeatable).
     /// Requires `--overlay-log`; switches it from a value overlay to a DIFF
     /// overlay of the override's downstream cone.
@@ -62,6 +65,7 @@ enum Format {
     Dot,
     Json,
     Html,
+    Csv,
 }
 
 impl Format {
@@ -71,6 +75,7 @@ impl Format {
             Format::Dot => "dot",
             Format::Json => "json",
             Format::Html => "html",
+            Format::Csv => "csv",
         }
     }
 }
@@ -135,6 +140,7 @@ struct OverlayRequest<'a> {
     scenario: Option<&'a Path>,
     /// `--overlay-log` (VALUE overlay from a log; DIFF when `overrides` present).
     log: Option<&'a Path>,
+    trace: Option<&'a Path>,
     /// `--override` specs (repeatable; require `log`).
     overrides: &'a [String],
     /// `--at-time` seconds (the scrubber's initial tick; default = last tick).
@@ -165,6 +171,14 @@ impl OverlayRequest<'_> {
                 "--overlay-scenario and --overlay-log are mutually exclusive (pick one)".into(),
             );
         }
+        if self.trace.is_some() && (self.scenario.is_some() || self.log.is_some()) {
+            return Err(
+                "--overlay-trace conflicts with --overlay-scenario and --overlay-log".into(),
+            );
+        }
+        if self.at_time.is_some_and(|time| !time.is_finite()) {
+            return Err("--at-time must be finite".into());
+        }
         // An override only makes sense against a log (the counterfactual ground
         // truth); without one it is a usage error, never a silent value overlay.
         if !self.overrides.is_empty() && self.log.is_none() {
@@ -185,6 +199,8 @@ impl OverlayRequest<'_> {
                 eval::run_diff(project, cfg, log_path, self.overrides, nodes)
                     .map_err(|e| e.to_string())?
             }
+        } else if let Some(path) = self.trace {
+            trace::load(path, nodes)?
         } else {
             // No overlay flag: the structural v1 path.
             return Ok(None);
@@ -261,6 +277,7 @@ fn main() {
     let overlay_request = OverlayRequest {
         scenario: args.overlay_scenario.as_deref(),
         log: args.overlay_log.as_deref(),
+        trace: args.overlay_trace.as_deref(),
         overrides: &args.overrides,
         at_time: args.at_time,
     };
@@ -277,6 +294,16 @@ fn main() {
         Format::Dot => dot::render(&model),
         Format::Json => json::render(&model),
         Format::Html => html::render(&model),
+        Format::Csv => {
+            let Some(overlay) = &model.overlay else {
+                eprintln!("m1-visualiser: --format csv requires an overlay");
+                process::exit(1);
+            };
+            trace::render_csv(overlay).unwrap_or_else(|e| {
+                eprintln!("m1-visualiser: cannot render CSV: {e}");
+                process::exit(1);
+            })
+        }
     };
 
     let out = args
@@ -285,6 +312,7 @@ fn main() {
 
     inputs.extend(args.overlay_scenario);
     inputs.extend(args.overlay_log);
+    inputs.extend(args.overlay_trace);
     if let Err(e) = output::write(&out, rendered.as_bytes(), &inputs) {
         eprintln!("m1-visualiser: {}: {e}", out.display());
         process::exit(1);

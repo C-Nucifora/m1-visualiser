@@ -183,6 +183,19 @@ pub enum OverlayCell {
     Bool(bool),
     /// A non-numeric display value (enum member, string) — label-only.
     Str(String),
+    /// No sample at this tick. Serialises to JSON null.
+    #[serde(untagged)]
+    Missing,
+}
+
+/// A recorded sample's origin in an aligned evaluator trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Computed,
+    Held,
+    External,
+    HeldExternal,
 }
 
 /// The per-node overlay payload: a value series aligned to [`Overlay::time`],
@@ -191,14 +204,50 @@ pub enum OverlayCell {
 pub struct NodeOverlay {
     /// One [`OverlayCell`] per tick, aligned to [`Overlay::time`].
     pub series: Vec<OverlayCell>,
+    /// The aligned reference column for comparisons.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub baseline: Option<Vec<OverlayCell>>,
+    /// Exact provenance in aligned traces. Older traces only identify external columns.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sources: Option<Vec<Option<Source>>>,
     /// Per-tick delta (counterfactual − logged) in [`OverlayKind::Diff`] mode;
     /// `None` for a [`OverlayKind::Value`] overlay.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub delta: Option<Vec<f64>>,
+    pub delta: Option<Vec<Option<f64>>>,
     /// The diff summary used by the colour ramp (`max |delta|`) in
     /// [`OverlayKind::Diff`] mode; `None` for a [`OverlayKind::Value`] overlay.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub max_abs_delta: Option<f64>,
+}
+
+impl NodeOverlay {
+    /// A column with one value or explicit gap per tick.
+    pub fn values(series: Vec<OverlayCell>) -> Self {
+        Self {
+            series,
+            baseline: None,
+            sources: None,
+            delta: None,
+            max_abs_delta: None,
+        }
+    }
+
+    /// Attach a reference column and compute signed differences where both
+    /// samples are numeric. Gaps never contribute to the magnitude ramp.
+    pub(crate) fn compare(&mut self, baseline: Vec<OverlayCell>) {
+        let delta: Vec<_> = self
+            .series
+            .iter()
+            .zip(&baseline)
+            .map(|(now, before)| match (now, before) {
+                (OverlayCell::Num(a), OverlayCell::Num(b)) if (a - b).is_finite() => Some(a - b),
+                _ => None,
+            })
+            .collect();
+        self.max_abs_delta = delta.iter().flatten().map(|d| d.abs()).reduce(f64::max);
+        self.baseline = Some(baseline);
+        self.delta = Some(delta);
+    }
 }
 
 /// A value/diff overlay keyed by graph-node id.
@@ -391,7 +440,9 @@ mod tests {
             "Root.Demo.Output".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(50.0), OverlayCell::Num(50.0)],
-                delta: Some(vec![0.0, 0.0]),
+                baseline: None,
+                sources: None,
+                delta: Some(vec![Some(0.0), Some(0.0)]),
                 max_abs_delta: Some(0.0),
             },
         );
@@ -399,6 +450,8 @@ mod tests {
             "Root.Demo.Mode".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Str("Idle".into())],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -444,6 +497,8 @@ mod tests {
             node_id.to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(value)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -557,6 +612,8 @@ mod tests {
             "Root.Demo.Output".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(50.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },

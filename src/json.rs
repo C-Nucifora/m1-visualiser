@@ -77,6 +77,8 @@ mod tests {
             "Root.Demo.Output".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(50.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },

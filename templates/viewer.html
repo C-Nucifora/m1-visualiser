@@ -478,6 +478,14 @@ document.addEventListener("DOMContentLoaded", function () {
     if (evt.target === cy) { clearCone(); }
   });
 
+  function cellText(cell) {
+    if (!cell) { return "—"; }
+    if (typeof cell.num === "number") { return String(cell.num); }
+    if (typeof cell.bool === "boolean") { return String(cell.bool); }
+    if (typeof cell.str === "string") { return cell.str; }
+    return "—";
+  }
+
   // --- VALUE overlay: colour/size by value, time scrubber, value readout ------
   // Everything below is guarded by `GRAPH.overlay` of kind "value", so the
   // structural page (no overlay embedded) behaves exactly as v1 — the overlay
@@ -539,24 +547,9 @@ document.addEventListener("DOMContentLoaded", function () {
       return 24 + t * 40; // 24px..64px
     }
 
-    // Format an overlay cell for the readout / label: numeric verbatim, bool as
-    // true/false, string as-is.
-    function cellText(cell) {
-      if (!cell) { return ""; }
-      if (typeof cell.num === "number") { return String(cell.num); }
-      if (typeof cell.bool === "boolean") { return String(cell.bool); }
-      if (typeof cell.str === "string") { return cell.str; }
-      return "";
-    }
-
-    // Mark externally-driven nodes once (a dashed border + an "ext" badge in the
-    // label); these are simulated inputs, not evaluated outputs.
+    // Keep the original metadata separate so a later gap clears any old
+    // value, colour, size or external-input badge.
     cy.nodes().forEach(function (n) {
-      if (external.has(n.data("id"))) {
-        n.addClass("external");
-        var base = n.data("label") || "";
-        if (base.indexOf("ext") === -1) { n.data("label", base + "\next"); }
-      }
       n.data("ovBaseLabel", n.data("label") || "");
     });
 
@@ -569,15 +562,22 @@ document.addEventListener("DOMContentLoaded", function () {
         var no = (overlay.nodes || {})[id];
         if (!no) { return; }
         var cell = (no.series || [])[i];
-        if (!cell) { return; }
-        if (typeof cell.num === "number") {
-          n.data("label", n.data("ovBaseLabel"));
+        var source = no.sources && no.sources[i];
+        var ext = no.sources ? (source === "external" || source === "held_external")
+                             : !!cell && external.has(id);
+        var base = n.data("ovBaseLabel") + (ext ? "\next" : "");
+        n.toggleClass("external", ext);
+        if (!cell) {
+          n.data("label", base);
+          n.removeClass("overlay-num overlay-label");
+        } else if (typeof cell.num === "number") {
+          n.data("label", base);
           n.removeClass("overlay-label");
           n.data("ovColor", valueColor(cell.num));
           n.data("ovSize", valueSize(cell.num));
           n.addClass("overlay-num");
         } else {
-          n.data("label", n.data("ovBaseLabel") + "\n" + cellText(cell));
+          n.data("label", base + "\n" + cellText(cell));
           n.removeClass("overlay-num");
           n.addClass("overlay-label");
         }
@@ -710,10 +710,8 @@ document.addEventListener("DOMContentLoaded", function () {
       if (dSelectedNode) { diffReadout(dSelectedNode); }
     }
 
-    // The diff readout on node click: `id: logged → counterfactual (Δ delta)` for
-    // the focused node at the scrubber's current tick (logged = counterfactual −
-    // delta, since the series carries the counterfactual column). highlightCone
-    // still fires from its own tap handler for ad-hoc exploration.
+    // Older graphs only contain the recomputed series and the delta.
+    // New graphs carry the reference cells directly, including explicit gaps.
     function diffReadout(node) {
       if (!dReadout) { return; }
       var id = node.data("id");
@@ -724,7 +722,8 @@ document.addEventListener("DOMContentLoaded", function () {
       var cf = (cell && typeof cell.num === "number") ? cell.num : null;
       var delta = (no.delta || [])[i];
       var logged = (cf != null && typeof delta === "number") ? cf - delta : null;
-      dReadout.textContent = id + ": " + diffNum(logged) + " → " + diffNum(cf) +
+      var reference = no.baseline ? cellText(no.baseline[i]) : diffNum(logged);
+      dReadout.textContent = id + ": " + reference + " → " + cellText(cell) +
         " (Δ " + diffNum(delta) + ")";
     }
     cy.on("tap", "node", function (evt) {

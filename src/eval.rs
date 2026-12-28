@@ -14,10 +14,10 @@
 //! so `node.id == channel_path` lines up with no fuzzy matching. A trace channel
 //! with no matching node is ignored; a node with no trace column renders neutral.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use m1_eval::{Counterfactual, Engine, InputKind, Log, Scenario, Trace, Value};
+use m1_eval::{Counterfactual, Engine, InputKind, InputSeries, Log, Scenario, Trace, Value};
 
 use crate::model::{GraphNode, NodeOverlay, Overlay, OverlayCell, OverlayKind};
 
@@ -56,15 +56,13 @@ pub fn value_overlay_from_trace(trace: &Trace, nodes: &[GraphNode]) -> Overlay {
         .iter()
         .filter(|(path, _)| node_ids.contains(path.as_str()))
         .map(|(path, column)| {
-            let series = column.iter().map(value_cell).collect();
-            (
-                path.clone(),
-                NodeOverlay {
-                    series,
-                    delta: None,
-                    max_abs_delta: None,
-                },
-            )
+            // m1-eval v0.6.2 holds runner channels on every tick after the
+            // first write. Its public columns omit only the leading gap.
+            // Switch to channel_sample_at_tick once that API is released.
+            let gap = trace.time.len().saturating_sub(column.len());
+            let mut series = vec![OverlayCell::Missing; gap];
+            series.extend(column.iter().take(trace.time.len()).map(value_cell));
+            (path.clone(), NodeOverlay::values(series))
         })
         .collect();
 
@@ -123,16 +121,15 @@ pub fn value_overlay_from_log(log: &Log, nodes: &[GraphNode]) -> Overlay {
         .map(|series| {
             let cells = times
                 .iter()
-                .map(|t| value_cell(&series.sample(*t)))
+                .map(|t| {
+                    if has_started(series, *t) {
+                        value_cell(&series.sample(*t))
+                    } else {
+                        OverlayCell::Missing
+                    }
+                })
                 .collect();
-            (
-                series.channel.clone(),
-                NodeOverlay {
-                    series: cells,
-                    delta: None,
-                    max_abs_delta: None,
-                },
-            )
+            (series.channel.clone(), NodeOverlay::values(cells))
         })
         .collect();
 
@@ -147,47 +144,73 @@ pub fn value_overlay_from_log(log: &Log, nodes: &[GraphNode]) -> Overlay {
     }
 }
 
-/// Build a [`OverlayKind::Diff`] overlay from an `m1-eval` [`Counterfactual`],
-/// keyed by graph-node id.
-///
-/// Starts from the [`OverlayKind::Value`] overlay of the counterfactual
-/// [`Trace`] (so each node's `series` is the recomputed column and
-/// [`Overlay::external`] is populated), then switches `kind` to `Diff` and
-/// layers the per-channel diff on top: for every `cf.diff.channels` entry whose
-/// path matches a node already in the overlay, the [`NodeOverlay`] gains its
-/// per-tick `delta` and `max_abs_delta`. [`Overlay::changed`] is
-/// [`Diff::changed_channels`](m1_eval::Diff::changed_channels) filtered to node
-/// ids, and [`Overlay::eps`] is the diff's threshold.
-///
-/// The **no-op ⇒ no change** invariant is preserved: a diff with no changed
-/// channels yields an empty `changed` set (the engine's identity counterfactual
-/// reports none, so nothing is highlighted).
+fn has_started(series: &InputSeries, time: f64) -> bool {
+    match &series.kind {
+        InputKind::Const(_) => true,
+        InputKind::Series(points) => points.first().is_some_and(|(first, _)| time >= *first),
+    }
+}
+
+/// Compare a counterfactual to its logged columns on the shared time axis.
+/// The evaluator's compact delta columns can omit late samples. Recompute
+/// after aligning the values so the first difference lands on the right tick.
 pub fn diff_overlay(cf: &Counterfactual, nodes: &[GraphNode]) -> Overlay {
+    diff_with_log(cf, nodes, None)
+}
+
+fn diff_with_log(cf: &Counterfactual, nodes: &[GraphNode], log: Option<&Log>) -> Overlay {
     let mut overlay = value_overlay_from_trace(&cf.trace, nodes);
     overlay.kind = OverlayKind::Diff;
-
-    // Attach per-tick delta + summary to the nodes that have a diff column. A
-    // `ChannelDiff` exists only for channels shared (numerically) by trace and
-    // log, so this is a subset of the value-overlay nodes; the rest stay neutral.
-    for (path, channel_diff) in &cf.diff.channels {
-        if let Some(node_overlay) = overlay.nodes.get_mut(path) {
-            node_overlay.delta = Some(channel_diff.delta.clone());
-            node_overlay.max_abs_delta = Some(channel_diff.max_abs_delta);
-        }
-    }
-
-    // The changed cone, restricted to graph nodes. `changed_channels` is already
-    // sorted and empty for a no-op override (the load-bearing invariant).
-    overlay.changed = cf
-        .diff
-        .changed_channels()
+    overlay.eps = Some(cf.diff.eps);
+    let by_name: BTreeMap<_, _> = log
         .into_iter()
-        .filter(|path| overlay.nodes.contains_key(*path))
-        .map(str::to_string)
+        .flat_map(|l| &l.channels)
+        .map(|series| (series.channel.as_str(), series))
         .collect();
 
-    overlay.eps = Some(cf.diff.eps);
+    for (path, diff) in &cf.diff.channels {
+        let Some(node) = overlay.nodes.get_mut(path) else {
+            continue;
+        };
+        let source = cf
+            .diff
+            .mapping
+            .get(path)
+            .and_then(|name| by_name.get(name.as_str()));
+        let gap = overlay.time.len().saturating_sub(diff.counterfactual.len());
+        let mut changed = false;
+        let baseline = overlay
+            .time
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if source.is_some_and(|series| !has_started(series, *t)) {
+                    return OverlayCell::Missing;
+                }
+                let Some(&before) = diff.logged.get(i) else {
+                    return OverlayCell::Missing;
+                };
+                if let Some(&after) = i.checked_sub(gap).and_then(|j| diff.counterfactual.get(j)) {
+                    changed |= before.is_finite() != after.is_finite()
+                        || (before.is_finite() && (after - before).abs() > cf.diff.eps);
+                }
+                number_cell(before)
+            })
+            .collect();
+        node.compare(baseline);
+        if changed {
+            overlay.changed.push(path.clone());
+        }
+    }
     overlay
+}
+
+fn number_cell(value: f64) -> OverlayCell {
+    if value.is_finite() {
+        OverlayCell::Num(value)
+    } else {
+        OverlayCell::Missing
+    }
 }
 
 /// Map one `m1-eval` [`Value`] to a faithful, ramp-aware [`OverlayCell`].
@@ -203,7 +226,7 @@ fn value_cell(value: &Value) -> OverlayCell {
         Value::Bool(b) => OverlayCell::Bool(*b),
         Value::Enum { member, .. } => OverlayCell::Str(member.clone()),
         Value::Str(s) => OverlayCell::Str(s.clone()),
-        Value::M1(numeric) => OverlayCell::Num(numeric.as_f64()),
+        Value::M1(numeric) => number_cell(numeric.as_f64()),
     }
 }
 
@@ -288,7 +311,7 @@ pub fn run_diff(
         engine.override_channel(spec)?;
     }
     let cf = engine.run_counterfactual_diff()?;
-    Ok(diff_overlay(&cf, nodes))
+    Ok(diff_with_log(&cf, nodes, engine.log()))
 }
 
 #[cfg(test)]
@@ -538,9 +561,38 @@ mod tests {
         assert_eq!(overlay.time, cf.diff.time);
         assert_eq!(
             overlay.nodes["Root.CF.Mid"].delta,
-            Some(cf.diff.channels["Root.CF.Mid"].delta.clone())
+            Some(
+                cf.diff.channels["Root.CF.Mid"]
+                    .delta
+                    .iter()
+                    .copied()
+                    .map(Some)
+                    .collect()
+            )
         );
-        assert_eq!(overlay.nodes["Root.CF.Mid"].delta, Some(vec![5.0, 6.0]));
+        assert_eq!(
+            overlay.nodes["Root.CF.Mid"].delta,
+            Some(vec![Some(5.0), Some(6.0)])
+        );
+    }
+
+    #[test]
+    fn late_counterfactual_starts_at_its_first_write() {
+        let id = "Root.CF.Mid";
+        let nodes = [node(id)];
+        for (after, changed) in [(30.0, false), (31.0, true)] {
+            let cf =
+                counterfactual_with(&[(id, vec![after], vec![99.0, 30.0])], vec![0.0, 1.0], 1e-9);
+            let overlay = diff_overlay(&cf, &nodes);
+            let node = &overlay.nodes[id];
+            assert_eq!(
+                node.series,
+                vec![OverlayCell::Missing, OverlayCell::Num(after)]
+            );
+            assert_eq!(node.delta, Some(vec![None, Some(after - 30.0)]));
+            assert_eq!(node.max_abs_delta, Some(after - 30.0));
+            assert_eq!(!overlay.changed.is_empty(), changed);
+        }
     }
 
     #[test]

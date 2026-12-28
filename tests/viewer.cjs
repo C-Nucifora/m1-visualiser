@@ -57,7 +57,7 @@ for (const kind of ['value', 'diff']) {
   try {
     cy.getElementById('Root.A').emit('tap');
     const expected = kind === 'value'
-      ? ['Root.A = 10 (rpm)', 'Root.A = 20 (rpm)', 'Root.A =  (rpm)']
+      ? ['Root.A = 10 (rpm)', 'Root.A = 20 (rpm)', 'Root.A = — (rpm)']
       : ['Root.A: 9 → 10 (Δ 1)', 'Root.A: 18 → 20 (Δ 2)', 'Root.A: — → — (Δ —)'];
     for (const tick of [0, 1, 2, 0]) {
       e.scrubber.value = String(tick);
@@ -155,3 +155,28 @@ for (const id of ['constructor', '__proto__', 'toString']) {
   }
 }
 console.log('viewer cones traverse prototype names in both directions and cycles: passed');
+
+const sparse = boot({
+  ...graph, overlay: { kind: 'value', time: [0, 1, 2, 3], external: ['Root.A'],
+    nodes: { 'Root.A': {
+      series: [null, { bool: false }, null, { num: 0 }],
+      sources: [null, 'held_external', null, 'computed']
+    } } }
+});
+try {
+  const { cy, elements: e } = sparse;
+  const node = cy.getElementById('Root.A');
+  node.emit('tap');
+  for (const i of [3, 2, 1, 0, 1, 2, 3]) {
+    e.scrubber.value = String(i);
+    e.scrubber.listeners.input();
+    assert.equal(node.hasClass('external'), i === 1);
+    assert.equal(node.hasClass('overlay-num'), i === 3);
+    assert.equal(node.hasClass('overlay-label'), i === 1);
+    assert.equal(node.data('label'), 'A\n[rpm]' + (i === 1 ? '\next\nfalse' : ''));
+    assert.equal(e.readout.textContent, 'Root.A = ' + ['—', 'false', '—', '0'][i] + ' (rpm)');
+  }
+} finally {
+  sparse.cy.destroy();
+}
+console.log('viewer clears old samples and tracks exact provenance: passed');

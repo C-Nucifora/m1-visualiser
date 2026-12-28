@@ -56,6 +56,30 @@ m1-visualiser --overlay-log run.ld ...               # .ld needs --features ld
 `--at-time SECONDS` opens the viewer's scrubber at a given tick (default: the
 last tick).
 
+### Inspect a saved trace
+
+Run these commands against the same project that produced the trace.
+
+```sh
+m1-visualiser --overlay-trace run.json --out trace.html
+m1-visualiser --overlay-trace run.csv --at-time 0.25 --format dot
+m1-visualiser --overlay-trace run.json --format csv --out channels.csv
+```
+
+`--overlay-trace` accepts evaluator JSON with a `time` array and a `channels`
+object or a CSV whose first column is `time`. Times must increase strictly.
+Each channel needs one cell per tick. JSON `null` and empty CSV cells leave a
+gap, including before the first write. For a sparse run, use an evaluator
+that supports `--trace-format aligned`. Its version 2 JSON also records which
+samples came from external inputs. Short columns in older compact JSON lack
+tick positions and are rejected. Use JSON to preserve the distinction
+between strings, numbers and booleans.
+
+Recorded logs use a different rule. `--overlay-log` starts a channel at its
+first sample, then holds that value until the next sample. CSV export writes
+every tick and leaves missing values blank. Keep graphs and CSVs private if
+they contain project data.
+
 **Numeric overlays inherit the evaluator's limitations and should be treated as
 experimental.** `m1-eval` models the project's *schedule*, not the ECU itself
 (no execution budgets, stalls, preemption, or watchdogs), and its offline

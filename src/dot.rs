@@ -207,7 +207,7 @@ fn node_decl(node: &GraphNode, depth: usize, overlay: Option<&Overlay>) -> Strin
 /// The node's *at-time* numeric value from an [`Overlay`], or `None`.
 ///
 /// The at-time tick is the overlay's [`Overlay::start_tick`] hint when set, else
-/// the node series' last tick (the design's "last-tick value"). Only a numeric
+/// the shared axis's last tick (the design's "last-tick value"). Only a numeric
 /// ([`OverlayCell::Num`]) cell yields a value to append; boolean/string cells are
 /// label-only and nodes the overlay never touched return `None`. The number is
 /// formatted like Rust's default `f64` display (e.g. `50`, not `50.0`).
@@ -215,11 +215,10 @@ fn at_time_value(overlay: &Overlay, node_id: &str) -> Option<f64> {
     let series = &overlay.nodes.get(node_id)?.series;
     let tick = overlay
         .start_tick
-        .filter(|&i| i < series.len())
-        .unwrap_or(series.len().checked_sub(1)?);
+        .unwrap_or(overlay.time.len().checked_sub(1)?);
     match series.get(tick)? {
         OverlayCell::Num(v) => Some(*v),
-        OverlayCell::Bool(_) | OverlayCell::Str(_) => None,
+        OverlayCell::Bool(_) | OverlayCell::Str(_) | OverlayCell::Missing => None,
     }
 }
 
@@ -363,6 +362,8 @@ mod tests {
             "Root.Other.Thing".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(99.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -393,6 +394,8 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(10.0), OverlayCell::Num(50.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -427,6 +430,8 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(10.0), OverlayCell::Num(50.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -460,6 +465,8 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Str("Idle".into())],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
