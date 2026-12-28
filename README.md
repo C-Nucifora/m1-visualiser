@@ -75,6 +75,11 @@ samples came from external inputs. Short columns in older compact JSON lack
 tick positions and are rejected. Use JSON to preserve the distinction
 between strings, numbers and booleans.
 
+For scenarios with a `simulation` table, run `m1-eval` with
+`--trace-format aligned` and open the result with `--overlay-trace`.
+The evaluator bundled with this visualiser predates the virtual hardware
+models. For two calibrations, save a trace for each and use `--compare-trace`.
+
 Recorded logs use a different rule. `--overlay-log` starts a channel at its
 first sample, then holds that value until the next sample. CSV export writes
 every tick and leaves missing values blank. Keep graphs and CSVs private if

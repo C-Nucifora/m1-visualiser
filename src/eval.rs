@@ -269,6 +269,23 @@ pub fn run_value_scenario(
     format: ScenarioFormat,
     nodes: &[GraphNode],
 ) -> Result<Overlay, EvalError> {
+    // The published evaluator ignores unknown top-level keys. Running a
+    // newer bench scenario without its sensors or actuators gives plausible
+    // but incorrect results. Replace this check with ScenarioFile when the
+    // released evaluator supports simulation.
+    type Keys = BTreeMap<String, serde::de::IgnoredAny>;
+    let has_simulation = match format {
+        ScenarioFormat::Toml => toml::from_str::<Keys>(scenario_src)
+            .is_ok_and(|fields| fields.contains_key("simulation")),
+        ScenarioFormat::Json => serde_json::from_str::<Keys>(scenario_src)
+            .is_ok_and(|fields| fields.contains_key("simulation")),
+    };
+    if has_simulation {
+        return Err(EvalError::UnsupportedConstruct {
+            kind: "simulation requires a newer evaluator. Run m1-eval with --trace-format aligned and use --overlay-trace".into(),
+            at: 0,
+        });
+    }
     let engine = Engine::load(project, cfg)?;
     let scenario = match format {
         ScenarioFormat::Toml => Scenario::from_toml_str(scenario_src)?,

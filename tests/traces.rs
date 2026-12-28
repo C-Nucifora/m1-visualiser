@@ -339,3 +339,42 @@ fn live_binary32_values_match_their_saved_decimal_representation() {
     );
     assert_eq!(model["overlay"]["changed"], json!([]));
 }
+
+#[test]
+fn the_bundled_evaluator_must_not_silently_drop_virtual_hardware() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    for (file, source) in [
+        (
+            "sensor.toml",
+            r#"
+mode = "function"
+target = "Demo.Update"
+duration_s = 0.02
+base_rate_hz = 100.0
+[[inputs]]
+channel = "Root.Demo.Speed"
+const = 20.0
+[[simulation.sensors]]
+channel = "Root.Demo.Speed"
+bias = 10.0
+"#,
+        ),
+        (
+            "sensor.json",
+            r#"{
+            "mode":"function", "target":"Demo.Update", "base_rate_hz":100, "duration_s":0.02,
+            "inputs":[{"channel":"Root.Demo.Speed","const":20.0}],
+            "simulation":{"sensors":[{"channel":"Root.Demo.Speed","bias":10.0}]}
+        }"#,
+        ),
+    ] {
+        fs::write(dir.join(file), source).unwrap();
+        let command = cli(dir)
+            .args(["--overlay-scenario", file])
+            .assert()
+            .failure();
+        assert!(String::from_utf8_lossy(&command.get_output().stderr).contains("--overlay-trace"));
+        assert!(!dir.join("graph").exists());
+    }
+}
