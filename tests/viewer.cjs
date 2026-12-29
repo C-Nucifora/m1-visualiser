@@ -263,6 +263,25 @@ try {
 }
 console.log('viewer finds failures and observed changes with and without a trace: passed');
 
+const cells = boot({
+  nodes: [{ id: 'Root.Engine.Boost', kind: 'table' }], edges: [],
+  impact: require('./fixtures/impact-cells.json')
+});
+try {
+  const { cy, elements: e } = cells;
+  const first = 'Root.Engine.Boost · changed Body.Value[0,1,0] · "30" → "35"';
+  const second = 'Root.Engine.Boost · changed Body.Value[1,0,0] · "20" → "25"';
+  for (const entry of [first, second, first]) {
+    e['next-change'].listeners.click();
+    assert.equal(e['review-detail'].textContent, entry);
+  }
+  cy.getElementById('Root.Engine.Boost').emit('tap');
+  assert.equal(e['review-detail'].textContent, first + ' · ' + second);
+} finally {
+  cells.cy.destroy();
+}
+console.log('viewer identifies each changed cell on the same calibration table: passed');
+
 const limits = boot({ ...graph, impact: {
   changes: [], affected: { channels: ['Root.A'], groups: [], functions: [] },
   observed: {

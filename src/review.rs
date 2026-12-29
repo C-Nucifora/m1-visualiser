@@ -48,10 +48,27 @@ pub struct Change {
     pub section: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
+    /// Zero-based X, Y and Z coordinates of a calibration table cell.
+    #[serde(
+        default,
+        deserialize_with = "table_site",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub site: Option<[usize; 3]>,
     #[serde(default)]
     pub before: Value,
     #[serde(default)]
     pub after: Value,
+}
+
+fn table_site<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[usize; 3]>, D::Error> {
+    let site = Value::deserialize(d)?;
+    // A free-form site can contain a private source location. Keep only
+    // coordinate triples and reject malformed arrays instead of truncating them.
+    if !site.is_array() {
+        return Ok(None);
+    }
+    serde_json::from_value(site).map_err(serde::de::Error::custom)
 }
 
 /// Paths identified through static dependencies.

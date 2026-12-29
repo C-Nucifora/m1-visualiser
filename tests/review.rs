@@ -82,6 +82,41 @@ fn only_review_fields_survive_and_the_failure_sets_the_initial_tick() {
 }
 
 #[test]
+fn impact_sites_accept_missing_coordinates_and_keep_private_metadata_out() {
+    let temp = reports();
+    let dir = temp.path();
+    let mut impact: serde_json::Value = serde_json::from_str(IMPACT).unwrap();
+    impact["changes"] = json!([
+        {"change": "changed", "section": "project", "path": "Project"},
+        {"change": "changed", "section": "calibration", "path": "Demo.Gain", "site": null},
+        {"change": "changed", "section": "calibration", "path": "Demo.Map",
+            "field": "Body.Value", "site": [0, 1, 2], "after": "</script><b>&"}
+    ]);
+    fs::write(dir.join("impact.json"), impact.to_string()).unwrap();
+    let args = ["--impact", "impact.json"];
+    let model = graph(dir, &args);
+    let edits = &model["impact"]["changes"];
+    assert!(edits[0].get("site").is_none());
+    assert!(edits[1].get("site").is_none());
+    assert_eq!(edits[2]["site"], json!([0, 1, 2]));
+    cli(dir).args(args).assert().success();
+    let html = fs::read_to_string(dir.join("graph")).unwrap();
+    assert!(!html.contains("</script><b>&"));
+    assert!(html.contains(r#"\u003c/script\u003e\u003cb\u003e\u0026"#));
+    for invalid in [
+        json!([1, 2]),
+        json!([-1, 0, 0]),
+        json!(["private-marker", 0, 0]),
+    ] {
+        impact["changes"][2]["site"] = invalid;
+        fs::write(dir.join("impact.json"), impact.to_string()).unwrap();
+        let failure = cli(dir).args(args).assert().failure();
+        assert!(!String::from_utf8_lossy(&failure.get_output().stderr).contains("private-marker"));
+    }
+    assert_eq!(fs::read_to_string(dir.join("graph")).unwrap(), html);
+}
+
+#[test]
 fn dot_calls_out_failed_and_affected_nodes_and_observed_samples() {
     let temp = reports();
     let dir = temp.path();

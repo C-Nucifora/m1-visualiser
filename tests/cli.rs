@@ -119,6 +119,34 @@ fn cli_writes_html_by_default() {
 }
 
 #[test]
+fn impact_json_and_html_keep_distinct_sites_on_the_same_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let impact = fixture_project().with_file_name("impact-cells.json");
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&impact).unwrap()).unwrap();
+    for format in ["json", "html"] {
+        let output = dir.path().join(format!("review.{format}"));
+        Command::cargo_bin("m1-visualiser")
+            .unwrap()
+            .arg("--project")
+            .arg(fixture_project())
+            .arg("--impact")
+            .arg(&impact)
+            .args(["--format", format, "--out"])
+            .arg(&output)
+            .assert()
+            .success();
+        let text = std::fs::read_to_string(output).unwrap();
+        let graph = if format == "html" {
+            embedded_graph_json(&text)
+        } else {
+            serde_json::from_str(&text).unwrap()
+        };
+        assert_eq!(graph["impact"]["changes"], report["changes"], "{format}");
+    }
+}
+
+#[test]
 fn cli_dot_and_json_formats() {
     let dir = tempfile::tempdir().expect("temp dir");
 

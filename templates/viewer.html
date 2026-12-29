@@ -598,6 +598,7 @@ document.addEventListener("DOMContentLoaded", function () {
       edits.forEach(function (edit) {
         mark(edit.path, "affected");
         var field = edit.field ? " " + edit.field : "";
+        if (Array.isArray(edit.site)) { field += describe(edit.site); }
         addEntry(edit.path, edit.change + field + " · " + describe(edit.before) + " → " + describe(edit.after));
       });
       observed.forEach(function (change) {

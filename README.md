@@ -122,6 +122,8 @@ The viewer opens there by default unless you supply `--at-time`. Checks
 without a channel, such as a missing CAN frame, still show a summary.
 
 **Next change** steps through edits and observed channel differences.
+Table edits show the zero-based X, Y and Z coordinates after the field
+name, such as `Body.Value[0,1,0]`. JSON exports keep those coordinates in `site`.
 A dashed orange border marks potential impact. A purple border marks an
 observed change. Failed channel limits appear in red. Select a node to
 see the values and the first differing tick. You can supply either report
