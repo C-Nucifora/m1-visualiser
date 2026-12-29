@@ -13,11 +13,97 @@
 //! When a [`GraphModel`] carries a value/diff [`Overlay`], DOT degrades
 //! gracefully: each node's *at-time* cell (its `start_tick`, else its last tick)
 //! is looked up by node id, and a numeric value is appended to that node's label
-//! (e.g. `Speed\n50`). Non-numeric cells and nodes the overlay never touched are
-//! left untouched, so an un-overlaid model renders byte-identically to v1.
+//! (e.g. `Speed\n50`). A comparison shows the reference and current value
+//! plus their numeric difference when available.
 
 use crate::model::{EdgeKind, GraphModel, GraphNode, NodeKind, Overlay, OverlayCell};
 use std::collections::{BTreeMap, HashMap};
+
+struct Annotations<'a> {
+    overlay: Option<&'a Overlay>,
+    marks: HashMap<&'a str, (&'static str, String)>,
+}
+
+impl<'a> Annotations<'a> {
+    fn new(model: &'a GraphModel) -> Self {
+        let mut marks = HashMap::new();
+        if let Some(impact) = &model.impact {
+            for path in impact.affected_paths() {
+                marks.insert(path.as_str(), ("darkorange3", "Affected".to_owned()));
+            }
+            for change in impact.observations() {
+                let mut label = format!(
+                    "Tick {} · {} → {} · ticks changed {}",
+                    change.first_tick, change.before, change.after, change.changed_ticks,
+                );
+                if change.before_source != change.after_source {
+                    label.push_str(&format!(
+                        " · {} → {}",
+                        change.before_source.as_deref().unwrap_or("—"),
+                        change.after_source.as_deref().unwrap_or("—")
+                    ));
+                }
+                marks.insert(change.path.as_str(), ("purple", label));
+            }
+            for issue in impact.observed.iter().flat_map(|o| &o.violations) {
+                if let Some(path) = &issue.path {
+                    let mut label = format!("Failed {}", issue.rule);
+                    if let Some(tick) = issue.tick {
+                        label.push_str(&format!(" · tick {tick}"));
+                    }
+                    marks.insert(path.as_str(), ("firebrick", label));
+                }
+            }
+        }
+        if let Some(failure) = &model.failure
+            && let Some(channel) = &failure.channel
+        {
+            marks.insert(channel.as_str(), ("firebrick", "Failed".to_owned()));
+        }
+        Self {
+            overlay: model.overlay.as_ref(),
+            marks,
+        }
+    }
+}
+
+fn graph_title(model: &GraphModel) -> Option<String> {
+    let mut lines: Vec<_> = model.title.clone().into_iter().collect();
+    if let Some(failure) = &model.failure {
+        let mut summary = format!("Failed {} · {}", failure.kind, failure.case);
+        if let Some(channel) = &failure.channel {
+            summary.push_str(&format!(" · {channel}"));
+        }
+        if let Some(tick) = failure.tick {
+            summary.push_str(&format!(" · tick {tick}"));
+        }
+        if let Some(expected) = &failure.expected {
+            summary.push_str(&format!(" · expected {expected}"));
+        }
+        if let Some(actual) = &failure.actual {
+            summary.push_str(&format!(" · got {actual}"));
+        }
+        lines.push(summary);
+    }
+    if let Some(impact) = &model.impact {
+        let mut summary = format!("Project edits · {}", impact.changes.len());
+        if let Some(observed) = &impact.observed {
+            if observed.same_time_grid == Some(false) {
+                summary.push_str(" · time axes differ");
+            } else {
+                summary.push_str(&format!(
+                    " · Changed channels · {}",
+                    observed.channels.len()
+                ));
+            }
+            if !observed.violations.is_empty() {
+                summary.push_str(&format!(" · Failed limits · {}", observed.violations.len()));
+            }
+        }
+        lines.push(summary);
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
 
 /// Render the model as a Graphviz DOT document.
 ///
@@ -35,8 +121,9 @@ pub fn render(model: &GraphModel) -> String {
     out.push_str("  rankdir=LR;\n");
     out.push_str("  node [fontname=\"Helvetica\"];\n");
     out.push_str("  edge [fontname=\"Helvetica\"];\n");
-    if let Some(title) = &model.title {
-        out.push_str(&format!("  label={};\n", quote(title)));
+    let annotations = Annotations::new(model);
+    if let Some(title) = graph_title(model) {
+        out.push_str(&format!("  label={};\n", quote(&title)));
         out.push_str("  labelloc=t;\n");
     }
 
@@ -67,7 +154,7 @@ pub fn render(model: &GraphModel) -> String {
     // top-level cluster recursively.
     if let Some(top_members) = members.get(&None) {
         for node in top_members {
-            out.push_str(&node_decl(node, 1, model.overlay.as_ref()));
+            out.push_str(&node_decl(node, 1, &annotations));
         }
     }
     if let Some(roots) = children_groups.get(&None) {
@@ -78,7 +165,7 @@ pub fn render(model: &GraphModel) -> String {
                 &children_groups,
                 &members,
                 1,
-                model.overlay.as_ref(),
+                &annotations,
                 &mut out,
             );
         }
@@ -142,7 +229,7 @@ fn emit_cluster<'a>(
     children_groups: &BTreeMap<Option<&'a str>, Vec<&'a str>>,
     members: &BTreeMap<Option<&'a str>, Vec<&'a GraphNode>>,
     depth: usize,
-    overlay: Option<&Overlay>,
+    annotations: &Annotations<'_>,
     out: &mut String,
 ) {
     let indent = "  ".repeat(depth);
@@ -152,12 +239,16 @@ fn emit_cluster<'a>(
         quote(&format!("cluster_{group_id}"))
     ));
     out.push_str(&format!("{indent}  label={};\n", quote(label)));
-    out.push_str(&format!("{indent}  color=orange;\n"));
+    if let Some((color, _)) = annotations.marks.get(group_id) {
+        out.push_str(&format!("{indent}  color={color}; penwidth=3;\n"));
+    } else {
+        out.push_str(&format!("{indent}  color=orange;\n"));
+    }
 
     // Direct non-group members of this cluster.
     if let Some(mems) = members.get(&Some(group_id)) {
         for node in mems {
-            out.push_str(&node_decl(node, depth + 1, overlay));
+            out.push_str(&node_decl(node, depth + 1, annotations));
         }
     }
     // Nested sub-clusters.
@@ -169,7 +260,7 @@ fn emit_cluster<'a>(
                 children_groups,
                 members,
                 depth + 1,
-                overlay,
+                annotations,
                 out,
             );
         }
@@ -179,23 +270,30 @@ fn emit_cluster<'a>(
 
 /// The DOT declaration line for a single non-group node at the given indent.
 ///
-/// When `overlay` is `Some` and carries a numeric at-time cell for this node
+/// When `overlay` carries a number or a comparison for this node
 /// (see [`at_time_value`]), the value is appended to the label as a final
 /// `\n<value>` segment, so the static export reads the value alongside the
 /// structural metadata. Absent such a cell the label is exactly the v1 label.
-fn node_decl(node: &GraphNode, depth: usize, overlay: Option<&Overlay>) -> String {
+fn node_decl(node: &GraphNode, depth: usize, annotations: &Annotations<'_>) -> String {
     let (shape, color) = node_style(node.kind);
     let mut label = node.label().to_string();
     if let Some(rate) = node.rate_hz {
-        label.push_str(&format!("\\n{rate} Hz"));
+        label.push_str(&format!("\n{rate} Hz"));
     } else if let Some(unit) = &node.unit {
-        label.push_str(&format!("\\n[{unit}]"));
+        label.push_str(&format!("\n[{unit}]"));
     }
-    if let Some(value) = overlay.and_then(|o| at_time_value(o, &node.id)) {
-        label.push_str(&format!("\\n{value}"));
+    if let Some(value) = annotations.overlay.and_then(|o| at_time_value(o, &node.id)) {
+        label.push_str(&format!("\n{value}"));
     }
+    let (color, emphasis) = match annotations.marks.get(node.id.as_str()) {
+        Some((mark, note)) => {
+            label.push_str(&format!("\n{note}"));
+            (*mark, ", penwidth=3")
+        }
+        None => (color, ""),
+    };
     format!(
-        "{}{} [label={}, shape={}, color={}];\n",
+        "{}{} [label={}, shape={}, color={}{emphasis}];\n",
         "  ".repeat(depth),
         quote(&node.id),
         quote(&label),
@@ -204,22 +302,34 @@ fn node_decl(node: &GraphNode, depth: usize, overlay: Option<&Overlay>) -> Strin
     )
 }
 
-/// The node's *at-time* numeric value from an [`Overlay`], or `None`.
-///
-/// The at-time tick is the overlay's [`Overlay::start_tick`] hint when set, else
-/// the node series' last tick (the design's "last-tick value"). Only a numeric
-/// ([`OverlayCell::Num`]) cell yields a value to append; boolean/string cells are
-/// label-only and nodes the overlay never touched return `None`. The number is
-/// formatted like Rust's default `f64` display (e.g. `50`, not `50.0`).
-fn at_time_value(overlay: &Overlay, node_id: &str) -> Option<f64> {
-    let series = &overlay.nodes.get(node_id)?.series;
+/// Read a single tick on the shared axis. Comparisons include both sides
+/// even for nonnumeric states and changes in sample availability.
+fn at_time_value(overlay: &Overlay, node_id: &str) -> Option<String> {
+    let node = overlay.nodes.get(node_id)?;
     let tick = overlay
         .start_tick
-        .filter(|&i| i < series.len())
-        .unwrap_or(series.len().checked_sub(1)?);
-    match series.get(tick)? {
-        OverlayCell::Num(v) => Some(*v),
-        OverlayCell::Bool(_) | OverlayCell::Str(_) => None,
+        .unwrap_or(overlay.time.len().checked_sub(1)?);
+    let after = node.series.get(tick)?;
+    if let Some(baseline) = &node.baseline {
+        let before = baseline.get(tick)?;
+        let mut label = format!("{} → {}", cell_text(before), cell_text(after));
+        if let Some(Some(delta)) = node.delta.as_ref().and_then(|d| d.get(tick)) {
+            label.push_str(&format!(" (Δ {delta})"));
+        }
+        return Some(label);
+    }
+    match after {
+        OverlayCell::Num(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn cell_text(cell: &OverlayCell) -> String {
+    match cell {
+        OverlayCell::Num(n) => n.to_string(),
+        OverlayCell::Bool(b) => b.to_string(),
+        OverlayCell::Str(s) => s.replace(['\n', '\r'], " "),
+        OverlayCell::Missing => "—".into(),
     }
 }
 
@@ -255,6 +365,9 @@ fn edge_style(kind: EdgeKind) -> (&'static str, &'static str) {
 /// Quote and escape a string as a DOT-safe double-quoted identifier/label.
 fn quote(s: &str) -> String {
     let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    // Escape literal backslashes before encoding line breaks. Graphviz
+    // otherwise prints the two characters `\\n` in the visible label.
+    let escaped = escaped.replace('\n', "\\n");
     format!("\"{escaped}\"")
 }
 
@@ -363,6 +476,8 @@ mod tests {
             "Root.Other.Thing".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(99.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -374,6 +489,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         };
         let overlaid = render(&sample().with_overlay(unmatched));
@@ -393,6 +509,8 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(10.0), OverlayCell::Num(50.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -404,6 +522,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         };
         let dot = render(&sample().with_overlay(overlay));
@@ -414,7 +533,7 @@ mod tests {
         // Last tick (50) is the default at-time value, appended after the unit.
         // The label's newline separators are DOT-escaped (`\\n`) by `quote`.
         assert!(
-            decl.contains("Speed\\\\n[rpm]\\\\n50"),
+            decl.contains("Speed\\n[rpm]\\n50"),
             "expected the at-time value appended to the label:\n{decl}"
         );
     }
@@ -427,6 +546,8 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(10.0), OverlayCell::Num(50.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -438,6 +559,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: Some(0),
         };
         let dot = render(&sample().with_overlay(overlay));
@@ -446,7 +568,7 @@ mod tests {
             .find(|l| l.contains("\"Root.Engine.Speed\" [label="))
             .expect("Speed node should be declared");
         assert!(
-            decl.contains("Speed\\\\n[rpm]\\\\n10"),
+            decl.contains("Speed\\n[rpm]\\n10"),
             "start_tick=0 should select the first cell (10):\n{decl}"
         );
     }
@@ -460,6 +582,8 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Str("Idle".into())],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -471,6 +595,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         };
         let bare = render(&sample());

@@ -11,8 +11,8 @@
 //! v1 is structural-first and covers all four edge types — data-flow,
 //! table-axis, hierarchy and schedule (see [`model::EdgeKind`]) — plus the
 //! interactive viewer (search, per-edge-kind filters, collapse/expand,
-//! dependency-cone highlight). The only deferred workflow is a numeric value
-//! overlay (via `m1-eval`); see the design doc.
+//! dependency-cone highlight). Optional overlays show evaluator and recorded
+//! values on the same structural graph.
 
 pub mod dataflow;
 pub mod dot;
@@ -21,3 +21,5 @@ pub mod html;
 pub mod json;
 pub mod loader;
 pub mod model;
+pub mod review;
+pub mod trace;

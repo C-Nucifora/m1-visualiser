@@ -57,7 +57,7 @@ for (const kind of ['value', 'diff']) {
   try {
     cy.getElementById('Root.A').emit('tap');
     const expected = kind === 'value'
-      ? ['Root.A = 10 (rpm)', 'Root.A = 20 (rpm)', 'Root.A =  (rpm)']
+      ? ['Root.A = 10 (rpm)', 'Root.A = 20 (rpm)', 'Root.A = — (rpm)']
       : ['Root.A: 9 → 10 (Δ 1)', 'Root.A: 18 → 20 (Δ 2)', 'Root.A: — → — (Δ —)'];
     for (const tick of [0, 1, 2, 0]) {
       e.scrubber.value = String(tick);
@@ -155,3 +155,150 @@ for (const id of ['constructor', '__proto__', 'toString']) {
   }
 }
 console.log('viewer cones traverse prototype names in both directions and cycles: passed');
+
+const sparse = boot({
+  ...graph, overlay: { kind: 'value', time: [0, 1, 2, 3], external: ['Root.A'],
+    nodes: { 'Root.A': {
+      series: [null, { bool: false }, null, { num: 0 }],
+      sources: [null, 'held_external', null, 'computed']
+    } } }
+});
+try {
+  const { cy, elements: e } = sparse;
+  const node = cy.getElementById('Root.A');
+  node.emit('tap');
+  for (const i of [3, 2, 1, 0, 1, 2, 3]) {
+    e.scrubber.value = String(i);
+    e.scrubber.listeners.input();
+    assert.equal(node.hasClass('external'), i === 1);
+    assert.equal(node.hasClass('overlay-num'), i === 3);
+    assert.equal(node.hasClass('overlay-label'), i === 1);
+    assert.equal(node.data('label'), 'A\n[rpm]' + (i === 1 ? '\next\nfalse' : ''));
+    assert.equal(e.readout.textContent, 'Root.A = ' + ['—', 'false', '—', '0'][i] + ' (rpm)');
+  }
+} finally {
+  sparse.cy.destroy();
+}
+console.log('viewer clears old samples and tracks exact provenance: passed');
+
+const comparison = boot({
+  ...graph, overlay: { kind: 'diff', time: [0, 1, 2, 3], reference_time: 0,
+    changed: ['Root.A'], nodes: { 'Root.A': {
+      baseline: [{ bool: false }, { str: 'Idle' }, null, { num: 5 }],
+      series: [{ bool: true }, null, { num: 0 }, { num: 2 }],
+      delta: [null, null, null, -3], max_abs_delta: 3
+    } } }
+});
+try {
+  const { cy, elements: e } = comparison;
+  assert.equal(e.comparison.textContent, '1 changed · reference at 0 s → current');
+  const node = cy.getElementById('Root.A');
+  assert.equal(node.hasClass('changed'), true);
+  node.emit('tap');
+  const expected = ['false → true (Δ —)', 'Idle → — (Δ —)', '— → 0 (Δ —)', '5 → 2 (Δ -3)'];
+  for (const i of [0, 1, 2, 3, 0]) {
+    e.scrubber.value = String(i);
+    e.scrubber.listeners.input();
+    assert.equal(e.readout.textContent, 'Root.A: ' + expected[i]);
+  }
+} finally {
+  comparison.cy.destroy();
+}
+console.log('viewer shows both sides of sparse and nonnumeric changes: passed');
+
+for (const kind of ['value', 'diff']) {
+  const { cy, elements: e } = boot({
+    ...graph,
+    failure: { kind: 'regression', case: '<Output>', channel: 'Root.B', tick: 1,
+      expected: 0, actual: false },
+    impact: {
+      changes: [{ change: 'modified', path: 'Root.A', field: 'gain', before: 1, after: 2 }],
+      affected: { channels: ['Root.B'], groups: ['Root'], functions: [] },
+      observed: { channels: [{ path: 'Root.B', first_tick: 2, changed_ticks: 3,
+        before: 2, after: 6 }] }
+    },
+    overlay: { kind, time: [0, 1, 2], start_tick: 0, changed: ['Root.A'],
+      nodes: { 'Root.B': { series: [null, { bool: false }, { num: 6 }],
+        baseline: [null, { num: 0 }, { num: 2 }], delta: [null, null, 4] } } }
+  });
+  try {
+    assert.equal(e['failure-summary'].textContent, 'Failed regression · <Output> · Root.B · tick 1 · expected 0 · got false');
+    assert.equal(e['impact-summary'].textContent, '1 edit · 2 affected · 1 changed in run');
+    const node = cy.getElementById('Root.B');
+    assert.equal(node.hasClass('regression'), true);
+    assert.equal(node.hasClass('observed'), true);
+    assert.equal(node.hasClass('cone-dimmed'), false);
+    assert.equal(cy.getElementById('Root').hasClass('cone-dimmed'), false);
+    assert.equal(cy.getElementById('Root.A').hasClass('affected'), true);
+    cy.getElementById('Root').emit('dblclick');
+    assert.equal(node.hasClass('hidden-collapse'), true);
+    e.search.value = 'not found';
+    e.search.listeners.input();
+    e['jump-failure'].listeners.click();
+    assert.equal(node.hasClass('hidden-collapse'), false);
+    assert.equal(node.hasClass('dimmed'), false);
+    assert.equal(node.hasClass('cone-focus'), true);
+    assert.equal(e.scrubber.value, '1');
+    assert.equal(e.readout.textContent, kind === 'value' ? 'Root.B = false' : 'Root.B: 0 → false (Δ —)');
+    e['next-change'].listeners.click();
+    assert.equal(e['review-detail'].textContent, 'Root.A · modified gain · 1 → 2');
+    e['next-change'].listeners.click();
+    assert.equal(e['review-detail'].textContent, 'Root.B · tick 2 · 2 → 6 · 3 changed ticks');
+    assert.equal(e.scrubber.value, '2');
+    assert.equal(e.readout.textContent, kind === 'value' ? 'Root.B = 6' : 'Root.B: 2 → 6 (Δ 4)');
+    cy.emit('tap');
+    assert.equal(node.hasClass('cone-dimmed'), false);
+  } finally {
+    cy.destroy();
+  }
+}
+
+const structural = boot({ ...graph, failure: { kind: 'can', case: 'No transmission', expected: [1, 2], actual: null } });
+try {
+  assert.equal(structural.elements['failure-summary'].textContent, 'Failed can · No transmission · expected [1,2] · got —');
+  assert.equal(structural.elements['jump-failure'].disabled, true);
+  assert.equal(structural.cy.nodes('.regression').length, 0);
+} finally {
+  structural.cy.destroy();
+}
+console.log('viewer finds failures and observed changes with and without a trace: passed');
+
+const cells = boot({
+  nodes: [{ id: 'Root.Engine.Boost', kind: 'table' }], edges: [],
+  impact: require('./fixtures/impact-cells.json')
+});
+try {
+  const { cy, elements: e } = cells;
+  const first = 'Root.Engine.Boost · changed Body.Value[0,1,0] · "30" → "35"';
+  const second = 'Root.Engine.Boost · changed Body.Value[1,0,0] · "20" → "25"';
+  for (const entry of [first, second, first]) {
+    e['next-change'].listeners.click();
+    assert.equal(e['review-detail'].textContent, entry);
+  }
+  cy.getElementById('Root.Engine.Boost').emit('tap');
+  assert.equal(e['review-detail'].textContent, first + ' · ' + second);
+} finally {
+  cells.cy.destroy();
+}
+console.log('viewer identifies each changed cell on the same calibration table: passed');
+
+const limits = boot({ ...graph, impact: {
+  changes: [], affected: { channels: ['Root.A'], groups: [], functions: [] },
+  observed: {
+    channels: [{ path: 'Root.A', first_tick: 1, changed_ticks: 1, before: 4, after: 4,
+      before_source: 'held', after_source: 'computed' }],
+    violations: [{ path: 'Root.A', tick: 2, rule: 'max' }]
+  }
+} });
+try {
+  const { cy, elements: e } = limits;
+  assert.equal(cy.getElementById('Root.A').hasClass('regression'), true);
+  assert.match(e['impact-summary'].textContent, /1 failed limit/);
+  e['next-change'].listeners.click();
+  assert.match(e['review-detail'].textContent, /held → computed/);
+  e['next-change'].listeners.click();
+  assert.equal(e['review-detail'].textContent, 'Root.A · Failed max · tick 2');
+} finally {
+  limits.cy.destroy();
+}
+console.log('viewer distinguishes sample provenance and highlights limit failures: passed');

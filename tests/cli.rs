@@ -119,6 +119,34 @@ fn cli_writes_html_by_default() {
 }
 
 #[test]
+fn impact_json_and_html_keep_distinct_sites_on_the_same_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let impact = fixture_project().with_file_name("impact-cells.json");
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&impact).unwrap()).unwrap();
+    for format in ["json", "html"] {
+        let output = dir.path().join(format!("review.{format}"));
+        Command::cargo_bin("m1-visualiser")
+            .unwrap()
+            .arg("--project")
+            .arg(fixture_project())
+            .arg("--impact")
+            .arg(&impact)
+            .args(["--format", format, "--out"])
+            .arg(&output)
+            .assert()
+            .success();
+        let text = std::fs::read_to_string(output).unwrap();
+        let graph = if format == "html" {
+            embedded_graph_json(&text)
+        } else {
+            serde_json::from_str(&text).unwrap()
+        };
+        assert_eq!(graph["impact"]["changes"], report["changes"], "{format}");
+    }
+}
+
+#[test]
 fn cli_dot_and_json_formats() {
     let dir = tempfile::tempdir().expect("temp dir");
 
@@ -841,4 +869,133 @@ fn cli_refuses_symlinked_sources_before_an_overlay_can_read_untracked_inputs() {
         );
         assert_eq!(std::fs::read_to_string(script).unwrap(), "Output = Speed;");
     }
+}
+
+#[test]
+fn graph_and_live_overlays_share_only_the_owning_projects_sources() {
+    use m1_visualiser::{
+        eval, loader,
+        model::{EdgeKind, OverlayCell},
+    };
+    let copy = copy_overlay_fixture();
+    let dir = copy.path();
+    let script = dir.join("Scripts/Demo.Update.m1scr");
+    let mixed = dir.join("Scripts/demo.update.M1SCR");
+    std::fs::rename(&script, &mixed).unwrap();
+    for directory in ["nested", ".git"] {
+        let child = dir.join(directory);
+        std::fs::create_dir(&child).unwrap();
+        if directory == "nested" {
+            std::fs::write(child.join("proJECT.M1PRJ"), "").unwrap();
+        }
+        std::fs::write(child.join("Demo.Update.m1scr"), "invalid = ;").unwrap();
+        std::fs::write(child.join("ignore.M1DBC"), "invalid").unwrap();
+    }
+    let project = dir.join("Project.m1prj");
+    let cfg = dir.join("parameters.m1cfg");
+    let (model, inputs) = loader::load_with_inputs(&project, Some(&cfg), None).unwrap();
+    assert_eq!(inputs, [mixed, project.clone(), cfg.clone()]);
+    assert!(model.edges.iter().any(|e| e.kind == EdgeKind::DataFlow
+        && e.from == "Root.Demo.Update"
+        && e.to == "Root.Demo.Output"));
+    let scenario = std::fs::read_to_string(dir.join("scenario.toml")).unwrap();
+    let values = eval::run_value_scenario(
+        &project,
+        Some(&cfg),
+        &scenario,
+        eval::ScenarioFormat::Toml,
+        &model.nodes,
+    )
+    .unwrap();
+    assert_eq!(
+        values.nodes["Root.Demo.Output"].series[0],
+        OverlayCell::Num(50.0)
+    );
+    let log = dir.join("run.csv");
+    let logged = eval::run_value_log(&project, Some(&cfg), &log, &model.nodes).unwrap();
+    assert_eq!(
+        logged.nodes["Root.Demo.Output"].series[0],
+        OverlayCell::Num(50.0)
+    );
+    let diff = eval::run_diff(
+        &project,
+        Some(&cfg),
+        &log,
+        &["Root.Demo.Speed=40".into()],
+        &model.nodes,
+    )
+    .unwrap();
+    assert_eq!(
+        diff.nodes["Root.Demo.Output"].series[0],
+        OverlayCell::Num(100.0)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn public_overlay_helpers_reject_linked_sources_without_the_cli() {
+    use m1_visualiser::{eval, loader};
+    let copy = copy_overlay_fixture();
+    let dir = copy.path();
+    let project = dir.join("Project.m1prj");
+    let cfg = dir.join("parameters.m1cfg");
+    let log = dir.join("run.csv");
+    let scenario = std::fs::read_to_string(dir.join("scenario.toml")).unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let source = external.path().join("Other.M1SCR");
+    std::fs::write(&source, "").unwrap();
+    for (target, link) in [
+        (external.path(), dir.join("linked")),
+        (source.as_path(), dir.join("Other.M1SCR")),
+        (source.as_path(), dir.join("Bus.M1DBC")),
+    ] {
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert!(loader::load(&project, Some(&cfg), None).is_err());
+        for result in [
+            eval::run_value_scenario(
+                &project,
+                Some(&cfg),
+                &scenario,
+                eval::ScenarioFormat::Toml,
+                &[],
+            ),
+            eval::run_value_log(&project, Some(&cfg), &log, &[]),
+            eval::run_diff(
+                &project,
+                Some(&cfg),
+                &log,
+                &["Root.Demo.Speed=40".into()],
+                &[],
+            ),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("symlinked project sources")
+            );
+        }
+        std::fs::remove_file(link).unwrap();
+    }
+}
+
+#[test]
+fn nearest_mixed_case_project_and_calibration_are_used_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    std::fs::create_dir_all(nested.join("Scripts")).unwrap();
+    std::fs::write(dir.path().join("Project.m1prj"), "wrong project").unwrap();
+    std::fs::write(nested.join("PROJECT.M1PRJ"), TABLE_PROJECT).unwrap();
+    std::fs::write(nested.join("parameters.M1CFG"), TABLE_CONFIG).unwrap();
+    let out = dir.path().join("graph.json");
+    Command::cargo_bin("m1-visualiser")
+        .unwrap()
+        .current_dir(nested.join("Scripts"))
+        .env_remove("M1_PROJECT")
+        .args(["--format", "json", "--out"])
+        .arg(&out)
+        .assert()
+        .success();
+    let json = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert!(json_has_table_dims(&json, "Root.Demo.Map"));
 }

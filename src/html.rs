@@ -107,6 +107,8 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(10.0), OverlayCell::Num(50.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -115,6 +117,8 @@ mod tests {
             "Root.Engine.Output".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(20.0), OverlayCell::Num(20.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -126,6 +130,7 @@ mod tests {
             external: ["Root.Engine.Output".to_string()].into_iter().collect(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: Some(1),
         };
         g.with_overlay(overlay)
@@ -145,7 +150,9 @@ mod tests {
             "Root.Engine.Speed".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(10.0), OverlayCell::Num(50.0)],
-                delta: Some(vec![0.0, 30.0]),
+                baseline: None,
+                sources: None,
+                delta: Some(vec![Some(0.0), Some(30.0)]),
                 max_abs_delta: Some(30.0),
             },
         );
@@ -153,7 +160,9 @@ mod tests {
             "Root.Engine.Output".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(20.0), OverlayCell::Num(20.0)],
-                delta: Some(vec![0.0, 0.0]),
+                baseline: None,
+                sources: None,
+                delta: Some(vec![Some(0.0), Some(0.0)]),
                 max_abs_delta: Some(0.0),
             },
         );
@@ -164,6 +173,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: vec!["Root.Engine.Speed".to_string()],
             eps: Some(1e-9),
+            reference_time: None,
             start_tick: Some(1),
         };
         g.with_overlay(overlay)

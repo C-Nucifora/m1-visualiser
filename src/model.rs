@@ -162,8 +162,7 @@ pub enum OverlayKind {
     /// Computed values at each tick (from a scenario, whole-project run, or a
     /// replayed log). Drives the colour/size-by-value viewer.
     Value,
-    /// Counterfactual deltas (a logged run vs. an override). Drives the
-    /// changed-cone highlight and the colour-by-magnitude-of-change viewer.
+    /// Signed changes relative to a recorded log, another run or a fixed tick.
     Diff,
 }
 
@@ -183,6 +182,19 @@ pub enum OverlayCell {
     Bool(bool),
     /// A non-numeric display value (enum member, string) — label-only.
     Str(String),
+    /// No sample at this tick. Serialises to JSON null.
+    #[serde(untagged)]
+    Missing,
+}
+
+/// A recorded sample's origin in an aligned evaluator trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Computed,
+    Held,
+    External,
+    HeldExternal,
 }
 
 /// The per-node overlay payload: a value series aligned to [`Overlay::time`],
@@ -191,14 +203,50 @@ pub enum OverlayCell {
 pub struct NodeOverlay {
     /// One [`OverlayCell`] per tick, aligned to [`Overlay::time`].
     pub series: Vec<OverlayCell>,
+    /// The aligned reference column for comparisons.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub baseline: Option<Vec<OverlayCell>>,
+    /// Exact provenance in aligned traces. Older traces only identify external columns.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sources: Option<Vec<Option<Source>>>,
     /// Per-tick delta (counterfactual − logged) in [`OverlayKind::Diff`] mode;
     /// `None` for a [`OverlayKind::Value`] overlay.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub delta: Option<Vec<f64>>,
+    pub delta: Option<Vec<Option<f64>>>,
     /// The diff summary used by the colour ramp (`max |delta|`) in
     /// [`OverlayKind::Diff`] mode; `None` for a [`OverlayKind::Value`] overlay.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub max_abs_delta: Option<f64>,
+}
+
+impl NodeOverlay {
+    /// A column with one value or explicit gap per tick.
+    pub fn values(series: Vec<OverlayCell>) -> Self {
+        Self {
+            series,
+            baseline: None,
+            sources: None,
+            delta: None,
+            max_abs_delta: None,
+        }
+    }
+
+    /// Attach a reference column and compute signed differences where both
+    /// samples are numeric. Gaps never contribute to the magnitude ramp.
+    pub(crate) fn compare(&mut self, baseline: Vec<OverlayCell>) {
+        let delta: Vec<_> = self
+            .series
+            .iter()
+            .zip(&baseline)
+            .map(|(now, before)| match (now, before) {
+                (OverlayCell::Num(a), OverlayCell::Num(b)) if (a - b).is_finite() => Some(a - b),
+                _ => None,
+            })
+            .collect();
+        self.max_abs_delta = delta.iter().flatten().map(|d| d.abs()).reduce(f64::max);
+        self.baseline = Some(baseline);
+        self.delta = Some(delta);
+    }
 }
 
 /// A value/diff overlay keyed by graph-node id.
@@ -226,6 +274,9 @@ pub struct Overlay {
     /// The diff threshold (`eps`) in [`OverlayKind::Diff`] mode; `None` otherwise.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub eps: Option<f64>,
+    /// Actual reference time selected for a fixed comparison, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reference_time: Option<f64>,
     /// The scrubber's initial tick — an index into [`Overlay::time`] the viewer
     /// opens on. Set by the CLI's `--at-time` flag (nearest tick to the requested
     /// second) or its default (the last tick). `None` when no overlay run set one;
@@ -249,6 +300,83 @@ impl Overlay {
             .enumerate()
             .min_by(|(_, a), (_, b)| (*a - time_s).abs().total_cmp(&(*b - time_s).abs()))
             .map(|(i, _)| i)
+    }
+
+    /// Compare two runs on identical time axes, or compare every tick with
+    /// one fixed reference sample. A fixed sample can come from this run.
+    /// A channel appearing or disappearing counts as a change, with no
+    /// numeric delta across the gap.
+    pub fn compare(
+        mut self,
+        mut reference: Option<Self>,
+        time: Option<f64>,
+    ) -> Result<Self, String> {
+        let source = reference.as_ref().unwrap_or(&self);
+        if self.kind != OverlayKind::Value || source.kind != OverlayKind::Value {
+            return Err("comparisons require value overlays".into());
+        }
+        if self.time.is_empty() || source.time.is_empty() {
+            return Err("cannot compare a run with no ticks".into());
+        }
+        let fixed = if let Some(t) = time {
+            if !t.is_finite() {
+                return Err("--compare-time must be finite".into());
+            }
+            let tick = source.nearest_tick(t).expect("nonempty reference");
+            self.reference_time = Some(source.time[tick]);
+            Some(tick)
+        } else {
+            if reference.is_none() {
+                return Err("a comparison needs a reference run or --compare-time".into());
+            }
+            if self.time != source.time {
+                return Err(
+                    "time axes differ. Use --compare-time to select a fixed reference tick".into(),
+                );
+            }
+            None
+        };
+
+        let ticks = self.time.len();
+        if let Some(other) = &reference {
+            for id in other.nodes.keys() {
+                self.nodes
+                    .entry(id.clone())
+                    .or_insert_with(|| NodeOverlay::values(vec![OverlayCell::Missing; ticks]));
+            }
+        }
+        self.kind = OverlayKind::Diff;
+        self.eps = Some(0.0);
+        self.changed.clear();
+        for (id, node) in &mut self.nodes {
+            let before = if let Some(other) = &mut reference {
+                other.nodes.remove(id).map(|column| column.series)
+            } else {
+                None
+            };
+            let baseline = if let Some(tick) = fixed {
+                let column = if reference.is_some() {
+                    before.as_ref()
+                } else {
+                    Some(&node.series)
+                };
+                let cell = column
+                    .and_then(|c| c.get(tick))
+                    .cloned()
+                    .unwrap_or(OverlayCell::Missing);
+                vec![cell; ticks]
+            } else {
+                before.unwrap_or_else(|| vec![OverlayCell::Missing; ticks])
+            };
+            if node.series.len() != ticks || baseline.len() != ticks {
+                return Err(format!("{id} has an unaligned series"));
+            }
+            if node.series != baseline {
+                self.changed.push(id.clone());
+            }
+            node.compare(baseline);
+        }
+        Ok(self)
     }
 
     /// Record `tick` as the scrubber's initial tick and return the overlay.
@@ -276,6 +404,12 @@ pub struct GraphModel {
     /// un-overlaid model serialises byte-identically to v1 (the `skip` below).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub overlay: Option<Overlay>,
+    /// Optional CI annotation. Paths in the source report are never followed.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub failure: Option<crate::review::Failure>,
+    /// Optional historical project and channel changes.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub impact: Option<crate::review::Impact>,
 }
 
 impl GraphModel {
@@ -286,6 +420,8 @@ impl GraphModel {
             nodes: Vec::new(),
             edges: Vec::new(),
             overlay: None,
+            failure: None,
+            impact: None,
         }
     }
 
@@ -391,7 +527,9 @@ mod tests {
             "Root.Demo.Output".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(50.0), OverlayCell::Num(50.0)],
-                delta: Some(vec![0.0, 0.0]),
+                baseline: None,
+                sources: None,
+                delta: Some(vec![Some(0.0), Some(0.0)]),
                 max_abs_delta: Some(0.0),
             },
         );
@@ -399,6 +537,8 @@ mod tests {
             "Root.Demo.Mode".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Str("Idle".into())],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -410,6 +550,7 @@ mod tests {
             external: ["Root.Demo.Speed".to_string()].into_iter().collect(),
             changed: vec!["Root.Demo.Output".to_string()],
             eps: Some(1e-9),
+            reference_time: None,
             start_tick: Some(1),
         };
         let json = serde_json::to_string(&overlay).unwrap();
@@ -444,6 +585,8 @@ mod tests {
             node_id.to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(value)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -455,6 +598,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         }
     }
@@ -557,6 +701,8 @@ mod tests {
             "Root.Demo.Output".to_string(),
             NodeOverlay {
                 series: vec![OverlayCell::Num(50.0)],
+                baseline: None,
+                sources: None,
                 delta: None,
                 max_abs_delta: None,
             },
@@ -568,6 +714,7 @@ mod tests {
             external: BTreeSet::new(),
             changed: Vec::new(),
             eps: None,
+            reference_time: None,
             start_tick: None,
         });
         let json = serde_json::to_string(&g).unwrap();

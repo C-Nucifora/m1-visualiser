@@ -5,7 +5,14 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-pub(crate) fn write(path: &Path, contents: &[u8], inputs: &[std::path::PathBuf]) -> io::Result<()> {
+pub(crate) fn write(
+    path: &Path,
+    contents: &[u8],
+    inputs: &[std::path::PathBuf],
+    private: bool,
+) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = private;
     let metadata = match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => {
             return Err(io::Error::other(
@@ -34,21 +41,23 @@ pub(crate) fn write(path: &Path, contents: &[u8], inputs: &[std::path::PathBuf])
     let mut builder = tempfile::Builder::new();
     builder.prefix(".m1-visualiser-").suffix(".tmp");
     #[cfg(unix)]
-    {
+    let mode = {
         use std::os::unix::fs::PermissionsExt;
         let mode = metadata
             .as_ref()
             .map_or(0o666, |m| m.permissions().mode() & 0o777);
+        // Reports can carry private channel values. Restrict access before
+        // writing any data, including when replacing a shared output.
+        let mode = if private { mode & 0o600 } else { mode };
         builder.permissions(fs::Permissions::from_mode(mode));
-    }
+        mode
+    };
     let mut temp = builder.tempfile_in(dir)?;
     #[cfg(unix)]
-    if let Some(meta) = &metadata {
+    if metadata.is_some() {
         use std::os::unix::fs::PermissionsExt;
-        // Creation applies umask; replacing a file must retain its existing mode.
-        temp.as_file().set_permissions(fs::Permissions::from_mode(
-            meta.permissions().mode() & 0o777,
-        ))?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
     }
     temp.write_all(contents)?;
     temp.flush()?;
@@ -103,7 +112,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("graph.json");
         fs::write(&out, "old").unwrap();
-        write(&out, b"new", &[]).unwrap();
+        write(&out, b"new", &[], false).unwrap();
         assert_eq!(fs::read(&out).unwrap(), b"new");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -118,7 +127,7 @@ mod tests {
         for mode in [0o600, 0o640, 0o664, 0o666] {
             fs::write(&out, "old").unwrap();
             fs::set_permissions(&out, fs::Permissions::from_mode(mode)).unwrap();
-            write(&out, b"new", &[]).unwrap();
+            write(&out, b"new", &[], false).unwrap();
             assert_eq!(
                 fs::metadata(&out).unwrap().permissions().mode() & 0o777,
                 mode
@@ -136,7 +145,7 @@ mod tests {
         let reference = dir.path().join("reference.json");
         let out = dir.path().join("graph.json");
         fs::write(&reference, "ordinary file").unwrap();
-        write(&out, b"new", &[]).unwrap();
+        write(&out, b"new", &[], false).unwrap();
         assert_eq!(
             fs::metadata(&out).unwrap().permissions().mode() & 0o777,
             fs::metadata(&reference).unwrap().permissions().mode() & 0o777
@@ -151,7 +160,7 @@ mod tests {
         fs::write(&input, "keep").unwrap();
         fs::hard_link(&input, &alias).unwrap();
         for out in [&input, &alias] {
-            assert!(write(out, b"bad", std::slice::from_ref(&input)).is_err());
+            assert!(write(out, b"bad", std::slice::from_ref(&input), false).is_err());
             assert_eq!(fs::read(&input).unwrap(), b"keep");
             assert_eq!(fs::read(&alias).unwrap(), b"keep");
         }
@@ -164,7 +173,7 @@ mod tests {
         let out = dir.path().join("graph.html");
         fs::create_dir(&out).unwrap();
         fs::write(out.join("keep"), "old").unwrap();
-        assert!(write(&out, b"bad", &[]).is_err());
+        assert!(write(&out, b"bad", &[], false).is_err());
         assert_eq!(fs::read(out.join("keep")).unwrap(), b"old");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -177,7 +186,7 @@ mod tests {
         let out = dir.path().join("m1-graph.html");
         fs::write(&input, "keep").unwrap();
         std::os::unix::fs::symlink(&input, &out).unwrap();
-        assert!(write(&out, b"bad", &[]).is_err());
+        assert!(write(&out, b"bad", &[], false).is_err());
         assert_eq!(fs::read(&input).unwrap(), b"keep");
         assert!(fs::symlink_metadata(out).unwrap().is_symlink());
     }
